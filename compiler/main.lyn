@@ -1,0 +1,130 @@
+// main.lyn: driver for the bootstrap compiler.
+// Argument 0 is the source file, argument 1 the output module path
+// (default "out.lync"), argument 2 "tokens" prints the token dump instead
+// of compiling. The lync driver supplies the arguments and reads them with
+// the arg_count / arg_read host functions.
+
+import "lex"
+import "ast"
+import "parser"
+import "emit"
+import "parse_expr"
+import "parse_expr2"
+import "parse_stmt"
+
+fn main() {
+    var pathbuf: [u8; 1024]
+    if arg_count() < 1 {
+        print_str("missing input file argument")
+        return
+    }
+    let pn = arg_read(0, pathbuf)
+    if pn <= 0 {
+        print_str("missing input file argument")
+        return
+    }
+    // arrays are passed by value, so trim here rather than in a helper
+    var plen = pn
+    while plen > 0 and ((pathbuf[plen - 1] as i32) == 10 or (pathbuf[plen - 1] as i32) == 13 or (pathbuf[plen - 1] as i32) == 32) {
+        plen = plen - 1
+    }
+    let n = file_read(pathbuf[0..plen], lex_src)
+    if n >= 0 {
+        importSetRoot(pathbuf, plen)
+    }
+    if n < 0 {
+        print_str("cannot read source file")
+        return
+    }
+    lex_len = n
+
+    var modebuf: [u8; 32]
+    var mn = 0
+    if arg_count() > 2 {
+        mn = arg_read(2, modebuf)
+    }
+    if mn > 0 and (modebuf[0] as i32) == 116 {
+        // token dump (M1)
+        lex_pos = 0
+        lex_line = 1
+        var done = false
+        while not done {
+            lexNext()
+            dumpToken()
+            if tk_kind == TokKind.eof {
+                done = true
+            }
+        }
+        buf_print()
+        return
+    }
+
+    // compile (M5) and write the module
+    pInit()
+    compileProgram()
+    if hasErr() {
+        if tk_kind == TokKind.invalid {
+            print_str("error: invalid token")
+        } else {
+            bufError(p_err)
+            buf_print()
+        }
+        return
+    }
+    writeModule()
+    if hasErr() {
+        bufError(p_err)
+        buf_print()
+        return
+    }
+    var outpath: [u8; 256]
+    var on = 0
+    var dn = 0
+    if arg_count() > 1 {
+        dn = arg_read(1, outpath)
+    }
+    if dn > 0 {
+        on = dn
+        while on > 0 and ((outpath[on - 1] as i32) == 10 or (outpath[on - 1] as i32) == 13 or (outpath[on - 1] as i32) == 32) {
+            on = on - 1
+        }
+    } else {
+        outpath[0] = 111
+        outpath[1] = 117
+        outpath[2] = 116
+        outpath[3] = 47
+        outpath[4] = 98
+        outpath[5] = 111
+        outpath[6] = 111
+        outpath[7] = 116
+        outpath[8] = 46
+        outpath[9] = 108
+        outpath[10] = 121
+        outpath[11] = 110
+        outpath[12] = 99
+        on = 13
+    }
+    // the module is kept in three chunks (see emit.lyn); write the first
+    // with file_write (which truncates) and the rest with file_append
+    var left = mod_n
+    var w = 0
+    if left > MOD_CHUNK {
+        w = file_write(outpath[0..on], mod_a[0..MOD_CHUNK])
+    } else {
+        w = file_write(outpath[0..on], mod_a[0..left])
+    }
+    if w >= 0 and left > MOD_CHUNK {
+        var rest = left - MOD_CHUNK
+        if rest > MOD_CHUNK {
+            w = file_append(outpath[0..on], mod_b[0..MOD_CHUNK])
+        } else {
+            w = file_append(outpath[0..on], mod_b[0..rest])
+        }
+    }
+    if w >= 0 and left > MOD_CHUNK * 2 {
+        w = file_append(outpath[0..on], mod_c[0..left - MOD_CHUNK * 2])
+    }
+    if w < 0 {
+        print_str("cannot write module")
+    }
+}

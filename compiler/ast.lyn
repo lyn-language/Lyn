@@ -1,0 +1,409 @@
+// ast.lyn: port of the shared type and syntax shapes in compiler/src/lync.zig
+// (lines 8 to 224). Milestone M2 of the bootstrap plan.
+//
+// Lyn enums carry no payload, so every Zig union(enum) becomes a struct with
+// a tag field plus the payload fields. Three shapes are affected: Scalar, Ty
+// and Const. LVal follows the same rule even though Zig lays it out as a union.
+//
+// Names are byte ranges (off, len) into a string store, not Lyn slices,
+// because slices cannot be struct fields.
+
+// ---------------------------------------------------------------------------
+// Bytecode opcodes (Op in lync.zig). Lyn enums are positional, so the numeric
+// encoding lives in opCode() below.
+
+enum Op {
+    halt, const_op, load, store, pop, gload, gstore,
+    add, sub, mul, div, rem, neg, not_, fmul, fdiv, convert, retag,
+    eq, ne, lt, le, gt, ge,
+    jmp, jz, call, ret, call_host,
+    print_i32, print_str, strbuf, fmt_op, print_fmt,
+    dup, new_struct, copy_obj, field_get_32, field_set_32,
+    arr_new, arr_lit, arr_get_32, arr_set_32,
+    slice_make, slice_get_32, range_check,
+    field_get_obj, field_set_obj,
+    fault,
+}
+
+fn opCode(o: Op): i32 {
+    return switch o {
+        Op.halt => 0x00,
+        Op.const_op => 0x01,
+        Op.load => 0x02,
+        Op.store => 0x03,
+        Op.pop => 0x07,
+        Op.gload => 0x08,
+        Op.gstore => 0x09,
+        Op.add => 0x10,
+        Op.sub => 0x11,
+        Op.mul => 0x12,
+        Op.div => 0x13,
+        Op.rem => 0x14,
+        Op.neg => 0x15,
+        Op.not_ => 0x16,
+        Op.fmul => 0x17,
+        Op.fdiv => 0x18,
+        Op.convert => 0x19,
+        Op.retag => 0x1A,
+        Op.eq => 0x20,
+        Op.ne => 0x21,
+        Op.lt => 0x22,
+        Op.le => 0x23,
+        Op.gt => 0x24,
+        Op.ge => 0x25,
+        Op.jmp => 0x30,
+        Op.jz => 0x31,
+        Op.call => 0x40,
+        Op.ret => 0x41,
+        Op.call_host => 0x42,
+        Op.print_i32 => 0x50,
+        Op.print_str => 0x51,
+        Op.strbuf => 0x52,
+        Op.fmt_op => 0x53,
+        Op.print_fmt => 0x54,
+        Op.dup => 0x60,
+        Op.new_struct => 0x61,
+        Op.copy_obj => 0x62,
+        Op.field_get_32 => 0x63,
+        Op.field_set_32 => 0x64,
+        Op.arr_new => 0x65,
+        Op.arr_lit => 0x66,
+        Op.arr_get_32 => 0x67,
+        Op.arr_set_32 => 0x68,
+        Op.slice_make => 0x69,
+        Op.slice_get_32 => 0x6A,
+        Op.range_check => 0x6B,
+        Op.field_get_obj => 0x6C,
+        Op.field_set_obj => 0x6D,
+        Op.fault => 0xFE,
+        _ => 0,
+    }
+}
+
+// operand of `convert` and of `retag`
+const K_INT = 0
+const K_FIXED = 1
+const K_FIXED32 = 2
+const K_BOOL = 3
+
+const max_params = 16
+
+// fault kinds encoded by Op.fault
+const FK_ASSERT = 19
+const FK_NO_ARM = 20
+
+// ---------------------------------------------------------------------------
+// Scalar: what an array or slice can hold. `none` is the absent value that
+// Ty.scalar() returns in Zig as null; no valid scalar has it.
+
+enum ScalarKind {
+    none,
+    i32, u32, u16, u8, bool_, fixed, fixed32, handle, enum_,
+}
+
+struct Scalar {
+    kind: ScalarKind,
+    enum_id: u32,
+}
+
+fn scalarKind(k: ScalarKind): Scalar {
+    return Scalar{ kind: k, enum_id: 0 }
+}
+
+fn scalarEnum(id: u32): Scalar {
+    return Scalar{ kind: ScalarKind.enum_, enum_id: id }
+}
+
+// ---------------------------------------------------------------------------
+// Ty
+
+enum TyKind {
+    void_, i32, u32, u16, u8, bool_, fixed, fixed32, handle,
+    enum_, struct_, array, slice,
+}
+
+struct Ty {
+    kind: TyKind,
+    id: u32,          // enum_ and struct_ index
+    arr_len: u32,     // array length
+    elem: Scalar,     // array element, or slice element
+}
+
+fn tyBasic(k: TyKind): Ty {
+    return Ty{ kind: k, id: 0, arr_len: 0, elem: scalarKind(ScalarKind.none) }
+}
+
+fn tyEnum(id: u32): Ty {
+    return Ty{ kind: TyKind.enum_, id: id, arr_len: 0, elem: scalarKind(ScalarKind.none) }
+}
+
+fn tyStruct(id: u32): Ty {
+    return Ty{ kind: TyKind.struct_, id: id, arr_len: 0, elem: scalarKind(ScalarKind.none) }
+}
+
+fn tyArray(len: u32, elem: Scalar): Ty {
+    return Ty{ kind: TyKind.array, id: 0, arr_len: len, elem: elem }
+}
+
+fn tySlice(elem: Scalar): Ty {
+    return Ty{ kind: TyKind.slice, id: 0, arr_len: 0, elem: elem }
+}
+
+fn tyVoid(): Ty { return tyBasic(TyKind.void_) }
+fn tyI32(): Ty { return tyBasic(TyKind.i32) }
+fn tyU32(): Ty { return tyBasic(TyKind.u32) }
+fn tyU16(): Ty { return tyBasic(TyKind.u16) }
+fn tyU8(): Ty { return tyBasic(TyKind.u8) }
+fn tyBool(): Ty { return tyBasic(TyKind.bool_) }
+fn tyFixed(): Ty { return tyBasic(TyKind.fixed) }
+fn tyFixed32(): Ty { return tyBasic(TyKind.fixed32) }
+fn tyHandle(): Ty { return tyBasic(TyKind.handle) }
+
+fn scalarEql(a: Scalar, b: Scalar): bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == ScalarKind.enum_ {
+        return a.enum_id == b.enum_id
+    }
+    return true
+}
+
+fn tyEql(a: Ty, b: Ty): bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == TyKind.enum_ or a.kind == TyKind.struct_ {
+        return a.id == b.id
+    }
+    if a.kind == TyKind.array {
+        return a.arr_len == b.arr_len and scalarEql(a.elem, b.elem)
+    }
+    if a.kind == TyKind.slice {
+        return scalarEql(a.elem, b.elem)
+    }
+    return true
+}
+
+fn intKind(t: Ty): bool {
+    if t.kind == TyKind.i32 or t.kind == TyKind.u32 or t.kind == TyKind.u16 or t.kind == TyKind.u8 or t.kind == TyKind.handle or t.kind == TyKind.enum_ {
+        return true
+    }
+    return false
+}
+
+fn isFixed(t: Ty): bool {
+    return t.kind == TyKind.fixed or t.kind == TyKind.fixed32
+}
+
+fn isComposite(t: Ty): bool {
+    return t.kind == TyKind.struct_ or t.kind == TyKind.array
+}
+
+// two different enum types never mix implicitly
+fn enumClash(a: Ty, b: Ty): bool {
+    return a.kind == TyKind.enum_ and b.kind == TyKind.enum_ and a.id != b.id
+}
+
+// Ty.scalar(): a Scalar whose kind is none means "not a scalar".
+fn tyScalar(t: Ty): Scalar {
+    return switch t.kind {
+        TyKind.enum_ => scalarEnum(t.id),
+        TyKind.void_ => scalarKind(ScalarKind.none),
+        TyKind.struct_ => scalarKind(ScalarKind.none),
+        TyKind.array => scalarKind(ScalarKind.none),
+        TyKind.slice => scalarKind(ScalarKind.none),
+        TyKind.i32 => scalarKind(ScalarKind.i32),
+        TyKind.u32 => scalarKind(ScalarKind.u32),
+        TyKind.u16 => scalarKind(ScalarKind.u16),
+        TyKind.u8 => scalarKind(ScalarKind.u8),
+        TyKind.bool_ => scalarKind(ScalarKind.bool_),
+        TyKind.fixed => scalarKind(ScalarKind.fixed),
+        TyKind.fixed32 => scalarKind(ScalarKind.fixed32),
+        TyKind.handle => scalarKind(ScalarKind.handle),
+        _ => scalarKind(ScalarKind.none),
+    }
+}
+
+// scalar.ty() in lync.zig
+fn scalarTy(s: Scalar): Ty {
+    if s.kind == ScalarKind.enum_ {
+        return tyEnum(s.enum_id)
+    }
+    if s.kind == ScalarKind.i32 { return tyBasic(TyKind.i32) }
+    if s.kind == ScalarKind.u32 { return tyBasic(TyKind.u32) }
+    if s.kind == ScalarKind.u16 { return tyBasic(TyKind.u16) }
+    if s.kind == ScalarKind.u8 { return tyBasic(TyKind.u8) }
+    if s.kind == ScalarKind.bool_ { return tyBasic(TyKind.bool_) }
+    if s.kind == ScalarKind.fixed { return tyBasic(TyKind.fixed) }
+    if s.kind == ScalarKind.fixed32 { return tyBasic(TyKind.fixed32) }
+    return tyBasic(TyKind.handle)
+}
+
+fn scalarSize(s: Scalar): u32 {
+    if s.kind == ScalarKind.u8 or s.kind == ScalarKind.bool_ {
+        return 1
+    }
+    if s.kind == ScalarKind.u16 {
+        return 2
+    }
+    return 4
+}
+
+// ---------------------------------------------------------------------------
+// Const: a literal value. `i` holds the integer forms, (s_off, s_len) a byte
+// range in the compiler's string store (see M5 emit.lyn for the store itself).
+
+enum ConstKind { i32, fixed, fixed32, str, bool_ }
+
+struct Const {
+    kind: ConstKind,
+    i: i32,
+    s_off: i32,
+    s_len: i32,
+    b: bool,
+}
+
+fn constI32(v: i32): Const {
+    return Const{ kind: ConstKind.i32, i: v, s_off: 0, s_len: 0, b: false }
+}
+
+fn constFixed(v: i32): Const {
+    return Const{ kind: ConstKind.fixed, i: v, s_off: 0, s_len: 0, b: false }
+}
+
+fn constFixed32(v: i32): Const {
+    return Const{ kind: ConstKind.fixed32, i: v, s_off: 0, s_len: 0, b: false }
+}
+
+fn constStr(off: i32, len: i32): Const {
+    return Const{ kind: ConstKind.str, i: 0, s_off: off, s_len: len, b: false }
+}
+
+fn constBool(v: bool): Const {
+    return Const{ kind: ConstKind.bool_, i: 0, s_off: 0, s_len: 0, b: v }
+}
+
+// ---------------------------------------------------------------------------
+// Declaration records. Lists become ranges into global pools; the pool arrays
+// live in the module that fills them (parser.lyn, M3).
+
+struct FieldDef {
+    name_off: i32,
+    name_len: i32,
+    ty: Ty,
+    offset: u32,
+    has_default: bool,
+    default: Const,
+}
+
+struct StructDef {
+    name_off: i32,
+    name_len: i32,
+    field_start: i32,   // index of the first FieldDef in the field pool
+    field_count: i32,
+    total_size: u32,
+}
+
+struct EnumDef {
+    name_off: i32,
+    name_len: i32,
+    member_start: i32,  // index of the first member name in the enum name pool
+    member_count: i32,
+}
+
+struct Param {
+    name_off: i32,
+    name_len: i32,
+    ty: Ty,
+}
+
+struct FuncSig {
+    name_off: i32,
+    name_len: i32,
+    param_start: i32,   // index of the first Param in the param pool
+    param_count: i32,
+    has_ret: bool,
+    ret: Ty,
+}
+
+struct GlobalDef {
+    name_off: i32,
+    name_len: i32,
+    ty: Ty,
+    slot: u16,
+    is_var: bool,
+}
+
+struct ConstDef {
+    name_off: i32,
+    name_len: i32,
+    value: Const,
+}
+
+struct LineEntry {
+    pc: u32,
+    line: u32,
+}
+
+// A function in progress. The three lists are ranges into the per-function
+// pools owned by the parser; a finished Func is copied out before those pools
+// are reset for the next function.
+struct Func {
+    name_off: i32,
+    name_len: i32,
+    num_locals: u32,
+    const_start: i32,
+    const_count: i32,
+    code_start: i32,
+    code_count: i32,
+    line_start: i32,
+    line_count: i32,
+}
+
+struct VarInfo {
+    slot: u32,
+    ty: Ty,
+    is_var: bool,
+}
+
+// LVal: tag plus the payload fields of all four forms. `def` is a copy, as in
+// lync.zig; `elem` and `len` belong to the index form.
+enum LValKind { local, global, field, index }
+
+struct LVal {
+    kind: LValKind,
+    slot: u16,
+    ty: Ty,
+    is_var: bool,
+    def: FieldDef,
+    elem: Scalar,
+    len: u32,
+}
+
+fn lvalIsVar(lv: LVal): bool {
+    return lv.is_var
+}
+
+// ExprResult: a parsed expression and its state while code is being emitted.
+// `has_fresh`, `has_pending` and `has_lval` stand in for Zig's optional fields.
+struct ExprResult {
+    ty: Ty,
+    fresh: bool,
+    has_pending: bool,
+    pending: Const,
+    has_lval: bool,
+    lval: LVal,
+    undo: i32,
+}
+
+struct StmtRes {
+    term: bool,
+    has_value: bool,
+    value: ExprResult,
+}
+
+struct BlockRes {
+    ty: Ty,
+    term: bool,
+}

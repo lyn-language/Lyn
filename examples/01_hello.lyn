@@ -1,0 +1,19 @@
+// hello.lyn: the smallest complete Lyn program.
+//   ./out/lync examples/hello.lyn -o out/hello.lync
+//   ./out/lyn out/hello.lync
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    print_str("hello from Lyn")
+    var p = Point{ x: 3, y: 4 }
+    print_i32(p.x + p.y)
+    p.x = 10
+    print_i32(p.x * p.y)
+    var a = [1, 2, 3]
+    a[1] = 20
+    print_i32(a[0] + a[1] + a[2])
+}

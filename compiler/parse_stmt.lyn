@@ -1,0 +1,698 @@
+// parse_stmt.lyn: statements and blocks (milestone M5).
+// Port of lync.zig parseBlock, parseStmt, emitAssign, parseLocal, parseReturn,
+// parseAssert, parseWhile, parseIf, parseSwitch (lines 1768 to 2058) and
+// parseImport (lines 2170 to 2199), now with code emission through emit.lyn
+// and the expression parser in parse_expr.lyn.
+
+import "lex"
+import "ast"
+import "parser"
+import "emit"
+import "parse_expr"
+
+fn blockRes(ty: Ty, term: bool): BlockRes {
+    return BlockRes{ ty: ty, term: term }
+}
+
+fn stmtNone(): StmtRes {
+    return StmtRes{ term: false, has_value: false, value: exprBasic(tyVoid()) }
+}
+
+fn stmtTerm(): StmtRes {
+    return StmtRes{ term: true, has_value: false, value: exprBasic(tyVoid()) }
+}
+
+fn stmtValue(e: ExprResult): StmtRes {
+    return StmtRes{ term: false, has_value: true, value: e }
+}
+
+fn parseBlock(want_value: bool): BlockRes {
+    expect(TokKind.lbrace)
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    let mark = sc_n
+    enterScope()
+    let saved_next = fs_next_local
+    var res = blockRes(tyVoid(), false)
+    var have_value = false
+    var go = true
+    while go and not hasErr() {
+        while tk_kind == TokKind.semicolon {
+            advance()
+        }
+        if tk_kind == TokKind.rbrace or tk_kind == TokKind.eof {
+            go = false
+        } else {
+            let st = parseStmt()
+            if hasErr() {
+                return res
+            }
+            while tk_kind == TokKind.semicolon {
+                advance()
+            }
+            let is_last = tk_kind == TokKind.rbrace or tk_kind == TokKind.eof
+            if st.has_value {
+                let v = st.value
+                if want_value and is_last {
+                    have_value = true
+                    res.ty = settle(v)
+                    if hasErr() {
+                        return res
+                    }
+                    emitOwned(res.ty, v)
+                } else if not v.has_pending {
+                    emitOp(Op.pop)
+                }
+            }
+            res.term = st.term
+            if is_last {
+                go = false
+            }
+        }
+    }
+    expect(TokKind.rbrace)
+    leaveScope()
+    fs_next_local = saved_next
+    if want_value and not have_value {
+        fail(PErr.expected_expr)
+    }
+    return res
+}
+
+fn parseStmt(): StmtRes {
+    if tk_kind == TokKind.kw_let {
+        parseLocal(false)
+        return stmtNone()
+    }
+    if tk_kind == TokKind.kw_var {
+        parseLocal(true)
+        return stmtNone()
+    }
+    if tk_kind == TokKind.kw_if {
+        let r = parseIf(false)
+        return StmtRes{ term: r.term, has_value: false, value: exprBasic(tyVoid()) }
+    }
+    if tk_kind == TokKind.kw_while {
+        parseWhile()
+        return stmtNone()
+    }
+    if tk_kind == TokKind.kw_switch {
+        let r = parseSwitch(false)
+        return StmtRes{ term: r.term, has_value: false, value: exprBasic(tyVoid()) }
+    }
+    if tk_kind == TokKind.kw_return {
+        return parseReturn()
+    }
+    if tk_kind == TokKind.kw_assert {
+        parseAssert()
+        return stmtNone()
+    }
+    let e = parseExpr()
+    if hasErr() {
+        return stmtNone()
+    }
+    if tk_kind == TokKind.eq and sameLine() {
+        emitAssign(e)
+        return stmtNone()
+    }
+    if e.ty.kind == TyKind.void_ {
+        return stmtNone()
+    }
+    return stmtValue(e)
+}
+
+fn emitAssign(e: ExprResult) {
+    if not e.has_lval {
+        fail(PErr.not_assignable)
+        return
+    }
+    let lv = e.lval
+    expect(TokKind.eq)
+    if hasErr() {
+        return
+    }
+    if not lvalIsVar(lv) {
+        fail(PErr.assign_to_immutable)
+        return
+    }
+    truncateCode(e.undo)
+    let val = parseExpr()
+    if hasErr() {
+        return
+    }
+    if lv.kind == LValKind.local {
+        coerce(val, lv.ty)
+        if hasErr() {
+            return
+        }
+        emitOwned(lv.ty, val)
+        emitOp(Op.store)
+        emit16(lv.slot as i32)
+    } else if lv.kind == LValKind.global {
+        coerce(val, lv.ty)
+        if hasErr() {
+            return
+        }
+        emitOwned(lv.ty, val)
+        emitOp(Op.gstore)
+        emit16(lv.slot as i32)
+    } else if lv.kind == LValKind.field {
+        coerce(val, lv.ty)
+        if hasErr() {
+            return
+        }
+        emitFieldSet(lv.slot as i32)
+    } else {
+        coerce(val, scalarTy(lv.elem))
+        if hasErr() {
+            return
+        }
+        emitOp(Op.arr_set_32)
+        emit32(scalarSize(lv.elem) as i32)
+        emit32(lv.len as i32)
+    }
+}
+
+// `let` and `var` locals
+fn parseLocal(is_var: bool) {
+    advance() // let / var
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let name = internTok()
+    advance()
+    var has_ty = false
+    var ty = tyVoid()
+    if tk_kind == TokKind.colon {
+        advance()
+        ty = parseType()
+        if hasErr() {
+            return
+        }
+        has_ty = true
+    }
+    var t = tyVoid()
+    if tk_kind == TokKind.eq or not is_var {
+        expect(TokKind.eq)
+        if hasErr() {
+            return
+        }
+        let e = parseExpr()
+        if hasErr() {
+            return
+        }
+        if has_ty {
+            coerce(e, ty)
+            if hasErr() {
+                return
+            }
+            t = ty
+        } else {
+            t = settle(e)
+            if hasErr() {
+                return
+            }
+            if t.kind == TyKind.void_ {
+                fail(PErr.type_mismatch)
+                return
+            }
+        }
+        emitOwned(t, e)
+    } else {
+        if not has_ty {
+            fail(PErr.expected_type)
+            return
+        }
+        t = ty
+        emitZero(t)
+        if hasErr() {
+            return
+        }
+    }
+    let slot = newTemp()
+    if hasErr() {
+        return
+    }
+    emitOp(Op.store)
+    emit16(slot)
+    declare(name, slot, t, is_var)
+}
+
+fn parseReturn(): StmtRes {
+    advance() // return
+    let has_value = not (tk_kind == TokKind.rbrace or tk_kind == TokKind.semicolon or
+        tk_kind == TokKind.eof or tk_line != p_last_line)
+    if not inFunction() {
+        fail(PErr.bad_return)
+        return stmtTerm()
+    }
+    let rt = curRet()
+    if has_value {
+        let e = parseExpr()
+        if hasErr() {
+            return stmtTerm()
+        }
+        if rt.kind == TyKind.void_ {
+            fail(PErr.bad_return)
+            return stmtTerm()
+        }
+        coerce(e, rt)
+        if hasErr() {
+            return stmtTerm()
+        }
+        emitOwned(rt, e)
+    } else if rt.kind != TyKind.void_ {
+        fail(PErr.bad_return)
+        return stmtTerm()
+    }
+    emitOp(Op.ret)
+    return stmtTerm()
+}
+
+fn parseAssert() {
+    advance() // assert
+    let e = parseExpr()
+    if hasErr() {
+        return
+    }
+    coerce(e, tyBool())
+    if hasErr() {
+        return
+    }
+    emitOp(Op.not_)
+    let skip = emitJump(Op.jz)
+    emitOp(Op.fault)
+    emitB(FK_ASSERT)
+    patchJump(skip)
+}
+
+fn parseWhile() {
+    advance() // while
+    let start = fs_code_n
+    let c = parseExpr()
+    if hasErr() {
+        return
+    }
+    coerce(c, tyBool())
+    if hasErr() {
+        return
+    }
+    let jz_end = emitJump(Op.jz)
+    parseBlock(false)
+    if hasErr() {
+        return
+    }
+    let back = emitJump(Op.jmp)
+    patchJumpTo(back, start)
+    patchJump(jz_end)
+}
+
+fn parseIf(as_expr: bool): BlockRes {
+    expect(TokKind.kw_if)
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    let c = parseExpr()
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    coerce(c, tyBool())
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    let jz_else = emitJump(Op.jz)
+    let then_res = parseBlock(as_expr)
+    if hasErr() {
+        return then_res
+    }
+    let jmp_end = emitJump(Op.jmp)
+    patchJump(jz_else)
+    var else_ty = tyVoid()
+    var term = then_res.term
+    if tk_kind == TokKind.kw_else {
+        advance()
+        if tk_kind == TokKind.kw_if {
+            let r2 = parseIf(as_expr)
+            if hasErr() {
+                return r2
+            }
+            else_ty = r2.ty
+            term = term and r2.term
+        } else {
+            let else_res = parseBlock(as_expr)
+            if hasErr() {
+                return else_res
+            }
+            else_ty = else_res.ty
+            term = term and else_res.term
+        }
+    } else {
+        if as_expr {
+            fail(PErr.type_mismatch)
+            return blockRes(tyVoid(), false)
+        }
+        term = false
+    }
+    patchJump(jmp_end)
+    if as_expr and not tyEql(then_res.ty, else_ty) {
+        fail(PErr.type_mismatch)
+        return blockRes(tyVoid(), false)
+    }
+    if as_expr {
+        return blockRes(then_res.ty, term)
+    }
+    return blockRes(tyVoid(), term)
+}
+
+fn parseSwitch(as_expr: bool): BlockRes {
+    advance() // switch
+    let subj = parseExpr()
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    let subj_ty = settle(subj)
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    if tyScalar(subj_ty).kind == ScalarKind.none {
+        fail(PErr.type_mismatch)
+        return blockRes(tyVoid(), false)
+    }
+    let tmp = newTemp()
+    emitOp(Op.store)
+    emit16(tmp)
+    expect(TokKind.lbrace)
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    var has_default = false
+    var all_term = true
+    var ty = tyVoid()
+    var have_ty = false
+    var ends: [i32; 64]
+    var ends_n: i32 = 0
+    var go = true
+    while go and not hasErr() {
+        while tk_kind == TokKind.comma or tk_kind == TokKind.semicolon {
+            advance()
+        }
+        if tk_kind == TokKind.rbrace or tk_kind == TokKind.eof {
+            go = false
+        } else {
+            if has_default {
+                fail(PErr.unreachable_arm)
+                return blockRes(tyVoid(), false)
+            }
+            var is_default = false
+            var skip: i32 = 0
+            if tk_kind == TokKind.ident and tk_len == 1 and (lex_src[tk_start] as i32) == 95 {
+                advance()
+                is_default = true
+                has_default = true
+            } else {
+                emitOp(Op.load)
+                emit16(tmp)
+                if tk_kind == TokKind.ident {
+                    let eidx = findEnumTok()
+                    if eidx >= 0 {
+                        if subj_ty.kind == TyKind.enum_ and subj_ty.id != eidx {
+                            fail(PErr.type_mismatch)
+                            return blockRes(tyVoid(), false)
+                        }
+                    }
+                }
+                let pat = parseLitConst()
+                if hasErr() {
+                    return blockRes(tyVoid(), false)
+                }
+                emitPending(pat, subj_ty)
+                if hasErr() {
+                    return blockRes(tyVoid(), false)
+                }
+                emitOp(Op.eq)
+                skip = emitJump(Op.jz)
+            }
+            expect(TokKind.fatarrow)
+            if hasErr() {
+                return blockRes(tyVoid(), false)
+            }
+            if tk_kind == TokKind.lbrace {
+                let r = parseBlock(as_expr)
+                if hasErr() {
+                    return r
+                }
+                if as_expr {
+                    if not have_ty {
+                        ty = r.ty
+                        have_ty = true
+                    } else if not tyEql(ty, r.ty) {
+                        fail(PErr.type_mismatch)
+                        return blockRes(tyVoid(), false)
+                    }
+                }
+                if not r.term {
+                    all_term = false
+                }
+            } else if as_expr {
+                let e = parseExpr()
+                if hasErr() {
+                    return blockRes(tyVoid(), false)
+                }
+                let et = settle(e)
+                if hasErr() {
+                    return blockRes(tyVoid(), false)
+                }
+                emitOwned(et, e)
+                if not have_ty {
+                    ty = et
+                    have_ty = true
+                } else if not tyEql(ty, et) {
+                    fail(PErr.type_mismatch)
+                    return blockRes(tyVoid(), false)
+                }
+                all_term = false
+            } else {
+                let st = parseStmt()
+                if hasErr() {
+                    return blockRes(tyVoid(), false)
+                }
+                if st.has_value {
+                    if not st.value.has_pending {
+                        emitOp(Op.pop)
+                    }
+                }
+                if not st.term {
+                    all_term = false
+                }
+            }
+            if ends_n < 64 {
+                ends[ends_n] = emitJump(Op.jmp)
+                ends_n = ends_n + 1
+            }
+            if not is_default {
+                patchJump(skip)
+            }
+        }
+    }
+    expect(TokKind.rbrace)
+    if hasErr() {
+        return blockRes(tyVoid(), false)
+    }
+    if not has_default {
+        emitOp(Op.fault)
+        emitB(FK_NO_ARM)
+    }
+    var i = 0
+    while i < ends_n {
+        patchJump(ends[i])
+        i = i + 1
+    }
+    var rty = tyVoid()
+    if as_expr {
+        rty = ty
+    }
+    return blockRes(rty, has_default and all_term)
+}
+
+// ---------------------------------------------------------------------------
+// imports (phase 1). Paths are kept in imp_p; the parent source is re-read
+// from disk on restore instead of keeping a second source buffer.
+
+const IMP_MAX = 32
+const IMP_PL = 256
+var imp_p: [u8; 1024]
+var imp_off: [i32; IMP_MAX]
+var imp_len: [i32; IMP_MAX]
+var imp_n: i32 = 0
+var imp_used: i32 = 0
+var cur_off: i32 = 0
+var cur_len: i32 = 0
+var cand: [u8; 264]
+var cand_n: i32 = 0
+var imp_probe: [u8; 4096]
+var imp_rel: [u8; IMP_PL]
+
+fn importSetRoot(path: [u8; 1024], n: i32) {
+    var i = 0
+    while i < n and i < IMP_PL {
+        imp_p[i] = path[i]
+        i = i + 1
+    }
+    imp_off[0] = 0
+    imp_len[0] = i
+    imp_n = 1
+    imp_used = i
+    cur_off = 0
+    cur_len = i
+}
+
+fn impCandEq(off: i32, len: i32): bool {
+    if len != cand_n {
+        return false
+    }
+    var i = 0
+    while i < len {
+        if imp_p[off + i] != cand[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn impBuild(rel_n: i32, with_suffix: bool) {
+    // dirname of the current file: up to and including the last '/'
+    var dirlen = 0
+    var i = 0
+    while i < cur_len {
+        if (imp_p[cur_off + i] as i32) == 47 {
+            dirlen = i + 1
+        }
+        i = i + 1
+    }
+    cand_n = 0
+    i = 0
+    while i < dirlen and cand_n < IMP_PL {
+        cand[cand_n] = imp_p[cur_off + i]
+        cand_n = cand_n + 1
+        i = i + 1
+    }
+    i = 0
+    while i < rel_n and cand_n < IMP_PL {
+        cand[cand_n] = imp_rel[i]
+        cand_n = cand_n + 1
+        i = i + 1
+    }
+    if with_suffix {
+        cand[cand_n] = 46
+        cand[cand_n + 1] = 108
+        cand[cand_n + 2] = 121
+        cand[cand_n + 3] = 110
+        cand_n = cand_n + 4
+    }
+}
+
+fn parseImport() {
+    advance() // import
+    if tk_kind != TokKind.str {
+        fail(PErr.expected_string)
+        return
+    }
+    let rel_n = expectString()
+    if hasErr() {
+        return
+    }
+    if imp_n >= IMP_MAX or rel_n > IMP_PL {
+        fail(PErr.import_failed)
+        return
+    }
+    var i = 0
+    while i < rel_n {
+        imp_rel[i] = esc_buf[i]
+        i = i + 1
+    }
+    impBuild(rel_n, true)
+    var rn = file_read(cand[0..cand_n], imp_probe)
+    if rn < 0 {
+        impBuild(rel_n, false)
+        rn = file_read(cand[0..cand_n], imp_probe)
+    }
+    if rn < 0 {
+        fail(PErr.import_failed)
+        return
+    }
+    // already included?
+    i = 0
+    while i < imp_n {
+        if impCandEq(imp_off[i], imp_len[i]) {
+            return
+        }
+        i = i + 1
+    }
+    if imp_used + cand_n > 1024 {
+        fail(PErr.too_complex)
+        return
+    }
+    let off = imp_used
+    i = 0
+    while i < cand_n {
+        imp_p[off + i] = cand[i]
+        i = i + 1
+    }
+    imp_off[imp_n] = off
+    imp_len[imp_n] = cand_n
+    imp_n = imp_n + 1
+    imp_used = imp_used + cand_n
+
+    // saved position (the parent's token state and path)
+    var sv_pos = lex_pos
+    var sv_line = lex_line
+    var sv_kind = tk_kind
+    var sv_start = tk_start
+    var sv_len = tk_len
+    var sv_int = tk_int
+    var sv_fixed = tk_fixed
+    var sv_msg = tk_msg
+    var sv_tline = tk_line
+    var sv_last = p_last_line
+    var oldoff = cur_off
+    var oldlen = cur_len
+    cur_off = off
+    cur_len = cand_n
+
+    let n = file_read(imp_p[cur_off..cur_off + cur_len], lex_src)
+    if n < 0 {
+        fail(PErr.import_failed)
+        return
+    }
+    lex_len = n
+    lex_pos = 0
+    lex_line = 1
+    lexNext()
+    p_last_line = tk_line
+    parseTopLevel()
+    if hasErr() {
+        return
+    }
+    // back to the parent file at the saved position
+    let bn = file_read(imp_p[oldoff..oldoff + oldlen], lex_src)
+    if bn < 0 {
+        fail(PErr.import_failed)
+        return
+    }
+    lex_len = bn
+    lex_pos = sv_pos
+    lex_line = sv_line
+    tk_kind = sv_kind
+    tk_start = sv_start
+    tk_len = sv_len
+    tk_int = sv_int
+    tk_fixed = sv_fixed
+    tk_msg = sv_msg
+    tk_line = sv_tline
+    p_last_line = sv_last
+    cur_off = oldoff
+    cur_len = oldlen
+}

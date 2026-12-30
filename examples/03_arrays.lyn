@@ -1,0 +1,10 @@
+fn sum3(values: [i32; 3]): i32 {
+    return values[0] + values[1] + values[2]
+}
+
+fn main() {
+    var values = [10, 20, 30]
+    values[1] = 25
+    print_i32(sum3(values))
+    print_i32(values[1] + values[2])
+}

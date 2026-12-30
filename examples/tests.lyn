@@ -1,0 +1,273 @@
+struct Counter {
+    count: i32,
+}
+
+struct Narrow {
+    flag: u8,
+    mid: u16,
+    count: i32,
+}
+
+enum Mode {
+    idle,
+    active,
+    fault,
+}
+
+enum StatusCode {
+    ok,
+    invalid,
+}
+
+struct Result {
+    ok: bool,
+    code: StatusCode,
+    value: i32,
+}
+
+var global_total: i32 = 6
+
+fn add(a: i32, b: i32): i32 {
+    return a + b
+}
+
+fn sum_array(values: [i32; 3]): i32 {
+    return values[0] + values[1] + values[2]
+}
+
+fn result_value(): Result {
+    return Result{ ok: true, code: StatusCode.ok, value: 12 }
+}
+
+fn unwrap_result(): Result {
+    let value = try result_value()
+    return Result{ ok: true, code: StatusCode.ok, value: value + 1 }
+}
+
+test "integer precedence" {
+    assert 1 + 2 * 3 == 7
+}
+
+test "function calls" {
+    assert add(12, 30) == 42
+}
+
+test "struct value copy" {
+    var first = Counter{ count: 3 }
+    var second = first
+    second.count = 8
+    assert first.count == 3
+    assert second.count == 8
+}
+
+test "array mutation and indexing" {
+    var values = [2, 4, 6]
+    values[1] = 10
+    assert values[0] + values[1] + values[2] == 18
+}
+
+test "array value copy to function" {
+    let values = [3, 5, 7]
+    assert sum_array(values) == 15
+}
+
+test "integer widths" {
+    var value = Narrow{ flag: 1, mid: 60000, count: 1000 }
+    value.flag = 2
+    value.mid = 300
+    assert value.flag == 2
+    assert value.mid == 300
+    assert value.count == 1000
+}
+
+test "while and conditional" {
+    var index: i32 = 0
+    var total: i32 = 0
+    while index < 5 {
+        if index % 2 == 0 {
+            total = total + index
+        }
+        index = index + 1
+    }
+    assert total == 6
+}
+
+test "switch expression" {
+    let mode = Mode.active
+    let code = switch mode {
+        Mode.idle => 0,
+        Mode.active => 1,
+        _ => 2,
+    }
+    assert code == 1
+}
+
+test "fixed point conversion" {
+    let value: fixed = 12.5
+    assert (value * 2 as fixed) as i32 == 25
+}
+
+test "format buffer length" {
+    var buffer: [u8; 32]
+    let count = fmt(buffer, "v={d}", 42)
+    assert count == 4
+}
+
+test "global initialisation" {
+    assert global_total == 6
+    global_total = global_total + 1
+    assert global_total == 7
+}
+
+test "try success value" {
+    let result = unwrap_result()
+    assert result.ok
+    assert result.value == 13
+}
+
+// ---- regression tests ----------------------------------------------------
+
+const LIMIT = 3
+
+struct Vec {
+    x: fixed = 1.5,
+    y: fixed32,
+    on: bool = true,
+}
+
+struct Inner {
+    n: i32 = 5,
+}
+
+struct Outer {
+    tag: u8,
+    inner: Inner,
+}
+
+var global_inner: Inner
+
+fn nothing() {
+}
+
+fn seven(): i32 {
+    return 7
+}
+
+fn replace_global(n: i32) {
+    global_inner = Inner{ n: n }
+}
+
+test "or and and truth tables" {
+    let t = true
+    let f = false
+    assert t or f
+    assert f or t
+    assert not (f or f)
+    assert t and t
+    assert not (t and f)
+}
+
+test "literal or constant on the left" {
+    let x = 4
+    assert 10 - x == 6
+    assert 100 / x == 25
+    assert 2 < x
+    assert LIMIT - x == -1
+}
+
+test "fixed and integer operands in either order" {
+    let v: fixed = 2.5
+    let n = 2
+    assert v + n == 4.5
+    assert n + v == 4.5
+    assert n - v == -0.5
+    assert (1 + 2.5) as i32 == 3
+    assert -v * 2 == -5.0
+    assert (v as fixed32) as i32 == 2
+}
+
+test "fixed and bool values in structs and arrays" {
+    var p = Vec{ y: 2.25 }
+    assert p.x * 2 == 3.0
+    assert p.y + 1 == 3.25
+    assert p.on
+    p.x = p.x + 1
+    assert p.x == 2.5
+    var values = [1.5, 2.5]
+    values[0] = values[0] + values[1]
+    assert values[0] == 4.0
+    var flags: [bool; 2]
+    flags[1] = true
+    assert flags[1] and not flags[0]
+}
+
+test "defaults apply to uninitialised structs" {
+    var p: Vec
+    assert p.x == 1.5
+    assert p.on
+}
+
+test "nested structs stay aligned and independent" {
+    var a = Outer{ tag: 1 }
+    var b = a
+    b.inner.n = 9
+    assert a.inner.n == 5
+    assert b.inner.n == 9
+}
+
+test "if and switch results are copies" {
+    var a = Inner{ n: 1 }
+    var b = if true { a } else { a }
+    var c = switch 0 {
+        _ => a,
+    }
+    b.n = 2
+    c.n = 3
+    assert a.n == 1
+}
+
+test "void calls leave the stack alone" {
+    var i = 0
+    while i < 500 {
+        nothing()
+        i = i + 1
+    }
+    assert seven() == 7
+}
+
+test "assigning a composite global" {
+    replace_global(11)
+    assert global_inner.n == 11
+}
+
+test "slice locals" {
+    var data = [1, 2, 3, 4]
+    let middle = data[1..LIMIT]
+    assert middle[0] + middle[1] == 5
+    let text = "hello"[0]
+    assert text == 104
+}
+
+test "constant array length and switch pattern" {
+    var data: [u16; LIMIT]
+    data[LIMIT - 1] = 60000
+    let found = switch 3 {
+        LIMIT => data[2] as i32,
+        _ => 0,
+    }
+    assert found == 60000
+}
+
+test "integer literal limits" {
+    let low = -2147483648
+    let high = 2147483647
+    assert low + high == -1
+}
+
+test "print placeholders" {
+    let id = 7
+    let active = true
+    let temp: fixed = 2.5
+    var text: [u8; 4] = [65, 66, 67, 0]
+    print("id={id} active={active} temp={temp} text={text} brace={{x}}")
+}

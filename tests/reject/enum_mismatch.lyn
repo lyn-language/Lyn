@@ -1,0 +1,5 @@
+enum A { one }
+enum B { two }
+fn main() {
+    let same = A.one == B.two
+}

@@ -1,0 +1,7 @@
+build
+build.exe
+*.pdb
+out/
+*.lync
+!seed/lync_seed.lync
+.zig-cache/

@@ -1,0 +1,69 @@
+// lib/buf.lyn: one fixed output buffer and append helpers.
+// Lyn has no heap, so text is built here byte by byte and printed with buf_print.
+
+const BUF_CAP = 8192
+
+var scratch: [u8; 16]
+var scratch_n: i32 = 0
+
+var out_buf: [u8; BUF_CAP]
+var out_len: i32 = 0
+
+fn buf_clear() {
+    out_len = 0
+}
+
+fn buf_flush() {
+    if out_len > 0 {
+        print(out_buf[0..out_len])
+    }
+    out_len = 0
+}
+
+fn buf_byte(b: i32) {
+    if out_len >= BUF_CAP {
+        buf_flush()
+    }
+    out_buf[out_len] = b as u8
+    out_len = out_len + 1
+}
+
+fn buf_i32(v: i32) {
+    if v == 0x80000000 {
+        buf_byte(45)
+        buf_byte(50)
+        buf_byte(49)
+        buf_byte(52)
+        buf_byte(55)
+        buf_byte(52)
+        buf_byte(56)
+        buf_byte(51)
+        buf_byte(54)
+        buf_byte(52)
+        buf_byte(56)
+        return
+    }
+    var x = v
+    if x < 0 {
+        buf_byte(45)
+        x = 0 - x
+    }
+    if x == 0 {
+        buf_byte(48)
+        return
+    }
+    scratch_n = 0
+    while x > 0 {
+        scratch[scratch_n] = (48 + x % 10) as u8
+        scratch_n = scratch_n + 1
+        x = x / 10
+    }
+    while scratch_n > 0 {
+        scratch_n = scratch_n - 1
+        buf_byte(scratch[scratch_n] as i32)
+    }
+}
+
+fn buf_print() {
+    buf_flush()
+}

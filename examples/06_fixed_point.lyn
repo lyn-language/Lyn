@@ -1,0 +1,9 @@
+fn main() {
+    let width: fixed = 12.5
+    let scale: fixed = 2
+    let result = width * scale
+    print_i32(result as i32)
+
+    let compact: fixed32 = result as fixed32
+    print_i32(compact as i32)
+}

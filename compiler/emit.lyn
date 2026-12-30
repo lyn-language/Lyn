@@ -1,0 +1,500 @@
+// emit.lyn: bytecode emission for the function being compiled (milestone M5).
+// Port of the emitter part of lync.zig: emitB/emit16/emit32/emitOp,
+// emitJump/patchJump, the per-function constant pool (constEql, addConst,
+// emitConst), truncateCode and hoist, plus the store that keeps finished
+// functions (code, lines, constants) for writeModule.
+//
+// All state is global: Lyn arrays are fixed size and passed by value, so the
+// emitter keeps its buffers in module globals and passes nothing.
+
+import "lex"
+import "ast"
+import "parser"
+
+const CODE_CAP = 40000
+const LINE_CAP = 4096
+const CONST_CAP = 1024
+
+// current function
+var fs_code: [u8; CODE_CAP]
+var fs_code_n: i32 = 0
+var fs_line_pc: [i32; LINE_CAP]
+var fs_line_no: [i32; LINE_CAP]
+var fs_line_n: i32 = 0
+var fs_next_local: i32 = 0
+var fs_max_local: i32 = 0
+var fs_ret: Ty = Ty{ kind: TyKind.void_, id: 0, arr_len: 0, elem: scalarKind(ScalarKind.none) }
+var fs_in_fn: bool = false
+
+var fc_kind: [ConstKind; CONST_CAP]
+var fc_i: [i32; CONST_CAP]
+var fc_off: [i32; CONST_CAP]
+var fc_len: [i32; CONST_CAP]
+var fc_b: [bool; CONST_CAP]
+var fc_n: i32 = 0
+
+// finished functions. Slot i is signature i; slot CAP_SIG is __init.
+const FN_SLOTS = 512
+const INIT_SLOT = 511
+
+var fn_ok: [bool; FN_SLOTS]
+var fn_nlocals: [i32; FN_SLOTS]
+var fn_cstart: [i32; FN_SLOTS]
+var fn_ccount: [i32; FN_SLOTS]
+var fn_start: [i32; FN_SLOTS]
+var fn_count: [i32; FN_SLOTS]
+var fn_lstart: [i32; FN_SLOTS]
+var fn_lcount: [i32; FN_SLOTS]
+
+// code is split across two arrays: the whole bootstrap is about 80 KB of
+// bytecode, over the 60000 element array limit of the Lyn type system.
+const POOL_CODE = 96000
+const CODE_CHUNK = 48000
+const POOL_CONST = 4096
+const POOL_LINE = 8192
+
+var p_code_a: [u8; CODE_CHUNK]
+var p_code_b: [u8; CODE_CHUNK]
+var p_code_n: i32 = 0
+
+fn codeAt(i: i32): i32 {
+    if i < CODE_CHUNK {
+        return p_code_a[i] as i32
+    }
+    return p_code_b[i - CODE_CHUNK] as i32
+}
+
+fn codeSet(i: i32, v: i32) {
+    if i < CODE_CHUNK {
+        p_code_a[i] = v as u8
+    } else {
+        p_code_b[i - CODE_CHUNK] = v as u8
+    }
+}
+var p_ck: [ConstKind; POOL_CONST]
+var p_ci: [i32; POOL_CONST]
+var p_coff: [i32; POOL_CONST]
+var p_clen: [i32; POOL_CONST]
+var p_cb: [bool; POOL_CONST]
+var p_cn: i32 = 0
+var p_lpc: [i32; POOL_LINE]
+var p_lno: [i32; POOL_LINE]
+var p_ln: i32 = 0
+
+fn emitInit() {
+    fs_code_n = 0
+    fs_line_n = 0
+    fs_next_local = 0
+    fs_max_local = 0
+    fs_ret = tyVoid()
+    fs_in_fn = false
+    fc_n = 0
+}
+
+// start a fresh function state for the body of signature `slot`
+fn fnBegin(ret: Ty) {
+    emitInit()
+    fs_ret = ret
+    fs_in_fn = true
+}
+
+fn inFunction(): bool {
+    return fs_in_fn
+}
+
+fn curRet(): Ty {
+    return fs_ret
+}
+
+fn emitB(b: i32) {
+    if fs_code_n >= CODE_CAP {
+        fail(PErr.too_complex)
+        return
+    }
+    if fs_line_n == 0 or fs_line_no[fs_line_n - 1] != p_last_line {
+        if fs_line_n >= LINE_CAP {
+        fail(PErr.too_complex)
+            return
+        }
+        fs_line_pc[fs_line_n] = fs_code_n
+        fs_line_no[fs_line_n] = p_last_line
+        fs_line_n = fs_line_n + 1
+    }
+    fs_code[fs_code_n] = b as u8
+    fs_code_n = fs_code_n + 1
+}
+
+fn emit16(v: i32) {
+    emitB(v % 256)
+    emitB((v / 256) % 256)
+}
+
+fn emit32(v: i32) {
+    emitB(v % 256)
+    emitB((v / 256) % 256)
+    emitB((v / 65536) % 256)
+    emitB((v / 16777216) % 256)
+}
+
+fn emitOp(op: Op) {
+    emitB(opCode(op))
+}
+
+// returns the position of the 4-byte offset written by the jump
+fn emitJump(op: Op): i32 {
+    emitOp(op)
+    let at = fs_code_n
+    emit32(0)
+    return at
+}
+
+fn bsplit(x0: i32, i: i32): i32 {
+    // byte i of x0, little endian, for negative values too: remainder is
+    // normalised and the division stays exact
+    var x = x0
+    var k = 0
+    var b = 0
+    while k <= i {
+        b = x % 256
+        if b < 0 {
+            b = b + 256
+        }
+        x = (x - b) / 256
+        k = k + 1
+    }
+    return b
+}
+
+fn putU32At(at: i32, v: i32) {
+    var i = 0
+    while i < 4 {
+        fs_code[at + i] = bsplit(v, i) as u8
+        i = i + 1
+    }
+}
+
+fn patchJumpTo(at: i32, target: i32) {
+    putU32At(at, target - (at + 4))
+}
+
+fn patchJump(at: i32) {
+    patchJumpTo(at, fs_code_n)
+}
+
+// drop code emitted after `mark`, and the line entries that go with it
+fn truncateCode(mark: i32) {
+    fs_code_n = mark
+    while fs_line_n > 0 and fs_line_pc[fs_line_n - 1] >= mark {
+        fs_line_n = fs_line_n - 1
+    }
+}
+
+fn revRange(from: i32, to: i32) {
+    var a = from
+    var b = to - 1
+    while a < b {
+        let t = fs_code[a]
+        fs_code[a] = fs_code[b]
+        fs_code[b] = t
+        a = a + 1
+        b = b - 1
+    }
+}
+
+// Move the code emitted since `end` back to `mark`, so that a left operand
+// finished after its right operand stays on the stack first. Jumps are
+// relative and never cross `mark`. Same as Zig's std.mem.rotate, done with
+// three reversals so no temp buffer is needed.
+fn hoist(mark: i32, end: i32, lines_len: i32) {
+    let n = fs_code_n - end
+    if n <= 0 {
+        return
+    }
+    revRange(mark, fs_code_n)
+    revRange(mark, mark + n)
+    revRange(mark + n, fs_code_n)
+    fs_line_n = lines_len
+    var i = 0
+    while i < fs_line_n {
+        if fs_line_pc[i] > mark {
+            fs_line_pc[i] = fs_line_pc[i] + n
+        }
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// constant pool of the current function
+
+fn constEql(a: Const, b: Const): bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == ConstKind.str {
+        if a.s_len != b.s_len {
+            return false
+        }
+        var i = 0
+        while i < a.s_len {
+            if sp[a.s_off + i] != sp[b.s_off + i] {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if a.kind == ConstKind.bool_ {
+        return a.b == b.b
+    }
+    return a.i == b.i
+}
+
+fn fcGet(i: i32): Const {
+    return Const{ kind: fc_kind[i], i: fc_i[i], s_off: fc_off[i], s_len: fc_len[i], b: fc_b[i] }
+}
+
+fn addConst(c: Const): i32 {
+    var i = 0
+    while i < fc_n {
+        if constEql(fcGet(i), c) {
+            return i
+        }
+        i = i + 1
+    }
+    if fc_n >= CONST_CAP {
+        fail(PErr.too_complex)
+        return 0
+    }
+    let idx = fc_n
+    fc_kind[idx] = c.kind
+    fc_i[idx] = c.i
+    fc_off[idx] = c.s_off
+    fc_len[idx] = c.s_len
+    fc_b[idx] = c.b
+    fc_n = fc_n + 1
+    return idx
+}
+
+fn emitConst(c: Const) {
+    if hasErr() {
+        return
+    }
+    let idx = addConst(c)
+    emitOp(Op.const_op)
+    emit32(idx)
+}
+
+fn emitKind(op: Op, kind: i32) {
+    emitOp(op)
+    emitB(kind)
+}
+
+fn newTemp(): i32 {
+    let slot = fs_next_local
+    if slot >= 1000 {
+        fail(PErr.too_complex)
+        return 0
+    }
+    fs_next_local = fs_next_local + 1
+    if fs_next_local > fs_max_local {
+        fs_max_local = fs_next_local
+    }
+    return slot
+}
+
+// ---------------------------------------------------------------------------
+// keeping a finished function
+
+fn poolConst(c: Const): i32 {
+    if p_cn >= POOL_CONST {
+        fail(PErr.too_complex)
+        return 0
+    }
+    let idx = p_cn
+    p_ck[idx] = c.kind
+    p_ci[idx] = c.i
+    p_coff[idx] = c.s_off
+    p_clen[idx] = c.s_len
+    p_cb[idx] = c.b
+    p_cn = p_cn + 1
+    return idx
+}
+
+// copy the current function state into the finished store at `slot`
+fn finishFunc(slot: i32) {
+    if hasErr() {
+        return
+    }
+    if slot < 0 or slot >= FN_SLOTS {
+        fail(PErr.too_complex)
+        return
+    }
+    if p_code_n + fs_code_n > POOL_CODE or p_cn + fc_n > POOL_CONST or p_ln + fs_line_n > POOL_LINE {
+        fail(PErr.too_complex)
+        return
+    }
+    fn_ok[slot] = true
+    fn_nlocals[slot] = fs_max_local
+    fn_cstart[slot] = p_cn
+    fn_ccount[slot] = fc_n
+    var i = 0
+    while i < fc_n {
+        poolConst(fcGet(i))
+        i = i + 1
+    }
+    fn_start[slot] = p_code_n
+    fn_count[slot] = fs_code_n
+    i = 0
+    while i < fs_code_n {
+        codeSet(p_code_n + i, fs_code[i] as i32)
+        i = i + 1
+    }
+    p_code_n = p_code_n + fs_code_n
+    fn_lstart[slot] = p_ln
+    fn_lcount[slot] = fs_line_n
+    i = 0
+    while i < fs_line_n {
+        p_lpc[p_ln + i] = fs_line_pc[i]
+        p_lno[p_ln + i] = fs_line_no[i]
+        i = i + 1
+    }
+    p_ln = p_ln + fs_line_n
+}
+
+// ---------------------------------------------------------------------------
+// module writer (bytecode format version 5)
+
+// The module of the self-compiled bootstrap is about 133 KB, over the array
+// limit, so the output is kept in three chunks and written in order.
+const MOD_CAP = 144000
+const MOD_CHUNK = 48000
+var mod_a: [u8; MOD_CHUNK]
+var mod_b: [u8; MOD_CHUNK]
+var mod_c: [u8; MOD_CHUNK]
+var mod_n: i32 = 0
+
+fn modAt(i: i32): i32 {
+    if i < MOD_CHUNK {
+        return mod_a[i] as i32
+    }
+    if i < MOD_CHUNK * 2 {
+        return mod_b[i - MOD_CHUNK] as i32
+    }
+    return mod_c[i - MOD_CHUNK * 2] as i32
+}
+
+fn modSet(i: i32, v: i32) {
+    if i < MOD_CHUNK {
+        mod_a[i] = v as u8
+    } else if i < MOD_CHUNK * 2 {
+        mod_b[i - MOD_CHUNK] = v as u8
+    } else {
+        mod_c[i - MOD_CHUNK * 2] = v as u8
+    }
+}
+
+fn put8(v: i32) {
+    if mod_n >= MOD_CAP {
+        fail(PErr.too_complex)
+        return
+    }
+    modSet(mod_n, v)
+    mod_n = mod_n + 1
+}
+
+fn put32(v: i32) {
+    put8(bsplit(v, 0))
+    put8(bsplit(v, 1))
+    put8(bsplit(v, 2))
+    put8(bsplit(v, 3))
+}
+
+fn putName(p: i32) {
+    let off = nOff(p)
+    let len = nLen(p)
+    put32(len)
+    var i = 0
+    while i < len {
+        put8(np[off + i] as i32)
+        i = i + 1
+    }
+}
+
+fn writeFunc(slot: i32, name: i32) {
+    if not fn_ok[slot] {
+        return
+    }
+    putName(name)
+    put32(fn_nlocals[slot])
+    put32(fn_ccount[slot])
+    let cs = fn_cstart[slot]
+    var i = 0
+    while i < fn_ccount[slot] {
+        let k = cs + i
+        if p_ck[k] == ConstKind.i32 {
+            put8(0)
+            put32(p_ci[k])
+        } else if p_ck[k] == ConstKind.fixed {
+            put8(1)
+            put32(p_ci[k])
+        } else if p_ck[k] == ConstKind.str {
+            put8(2)
+            put32(p_clen[k])
+            var j = 0
+            while j < p_clen[k] {
+                put8(sp[p_coff[k] + j] as i32)
+                j = j + 1
+            }
+        } else if p_ck[k] == ConstKind.bool_ {
+            put8(3)
+            if p_cb[k] {
+                put8(1)
+            } else {
+                put8(0)
+            }
+        } else {
+            put8(4)
+            put32(p_ci[k])
+        }
+        i = i + 1
+    }
+    put32(fn_count[slot])
+    i = 0
+    while i < fn_count[slot] {
+        put8(codeAt(fn_start[slot] + i))
+        i = i + 1
+    }
+    put32(fn_lcount[slot])
+    i = 0
+    while i < fn_lcount[slot] {
+        put32(p_lpc[fn_lstart[slot] + i])
+        put32(p_lno[fn_lstart[slot] + i])
+        i = i + 1
+    }
+}
+
+fn writeModule() {
+    mod_n = 0
+    put8(76) // L
+    put8(89) // Y
+    put8(78) // N
+    put8(66) // B
+    put8(5)
+    put8(0)
+    put8(0)
+    put8(0)
+    let has_init = fn_ok[INIT_SLOT]
+    var cnt = n_sigs
+    if has_init {
+        cnt = cnt + 1
+    }
+    put32(cnt)
+    var i = 0
+    while i < n_sigs {
+        writeFunc(i, sg_name[i])
+        i = i + 1
+    }
+    if has_init {
+        writeFunc(INIT_SLOT, initName())
+    }
+}

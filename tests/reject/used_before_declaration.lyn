@@ -1,0 +1,6 @@
+var total: i32 = later()
+fn later(): i32 {
+    return 1
+}
+fn main() {
+}

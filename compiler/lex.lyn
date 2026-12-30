@@ -1,0 +1,650 @@
+// lex.lyn: port of the Lexer in compiler/src/lync.zig.
+// The source text lives in lex_src; tokens hold offsets into it.
+// Sizes are lower than the plan: an array in Lyn holds at most 50000 elements,
+// so the source buffer is 16 KB and the token table is 16384 entries. The
+// source cap is also bounded by the driver arena (64 KB), because every
+// global array is allocated at run time by __init.
+
+import "lib/buf"
+
+const SRC_CAP = 46000
+const TOK_CAP = 16384
+
+enum TokKind {
+    ident,
+    int,
+    fixed,
+    str,
+    lparen,
+    rparen,
+    lbrace,
+    rbrace,
+    lbracket,
+    rbracket,
+    comma,
+    colon,
+    semicolon,
+    dot,
+    dotdot,
+    eq,
+    eqeq,
+    neq,
+    lt,
+    le,
+    gt,
+    ge,
+    plus,
+    minus,
+    star,
+    slash,
+    percent,
+    arrow,
+    fatarrow,
+    kw_const,
+    kw_var,
+    kw_let,
+    kw_struct,
+    kw_enum,
+    kw_fn,
+    kw_import,
+    kw_if,
+    kw_else,
+    kw_while,
+    kw_switch,
+    kw_return,
+    kw_try,
+    kw_as,
+    kw_and,
+    kw_or,
+    kw_not,
+    kw_true,
+    kw_false,
+    kw_assert,
+    kw_test,
+    invalid,
+    eof,
+}
+
+var lex_src: [u8; SRC_CAP]
+var lex_len: i32 = 0
+var lex_pos: i32 = 0
+var lex_line: i32 = 1
+
+// Current token, kept in globals: returning a struct by value allocates on
+// every token and exhausts the 64 KB host arena on larger files.
+var tk_kind: TokKind = TokKind.eof
+var tk_start: i32 = 0
+var tk_len: i32 = 0
+var tk_int: i32 = 0
+var tk_fixed: i32 = 0
+var tk_msg: i32 = 0
+var tk_line: i32 = 0
+
+fn setTok(k: TokKind, start: i32, len: i32) {
+    tk_kind = k
+    tk_start = start
+    tk_len = len
+    tk_int = 0
+    tk_fixed = 0
+    tk_msg = 0
+}
+
+
+struct Token {
+    kind: TokKind = TokKind.eof,
+    start: i32 = 0,
+    len: i32 = 0,
+    int_val: i32 = 0,
+    fixed_val: i32 = 0,
+    msg: i32 = 0,   // 1 unterminated comment, 2 unterminated string
+    line: i32 = 0,
+}
+
+const kw_TOTAL = 84
+const kw_COUNT = 21
+var kw_text: [u8; 84] = [
+    99, 111, 110, 115, 116, 118, 97, 114, 108, 101, 116, 115, 116, 114, 117, 99,
+    116, 101, 110, 117, 109, 102, 110, 105, 109, 112, 111, 114, 116, 105, 102, 101,
+    108, 115, 101, 119, 104, 105, 108, 101, 115, 119, 105, 116, 99, 104, 114, 101,
+    116, 117, 114, 110, 116, 114, 121, 97, 115, 97, 110, 100, 111, 114, 110, 111,
+    116, 116, 114, 117, 101, 102, 97, 108, 115, 101, 97, 115, 115, 101, 114, 116,
+    116, 101, 115, 116,
+]
+var kw_start: [i32; 21] = [
+    0, 5, 8, 11, 17, 21, 23, 29, 31, 35, 40, 46, 52, 55, 57, 60,
+    62, 65, 69, 74, 80,
+]
+var kw_len: [i32; 21] = [
+    5, 3, 3, 6, 4, 2, 6, 2, 4, 5, 6, 6, 3, 2, 3, 2,
+    3, 4, 5, 6, 4,
+]
+var kw_kind: [i32; 21] = [
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 47, 48, 49,
+]
+
+
+const kn_TOTAL = 296
+const kn_COUNT = 52
+var kn_text0: [u8; 256] = [
+    105, 100, 101, 110, 116, 105, 110, 116, 102, 105, 120, 101, 100, 115, 116, 114,
+    108, 112, 97, 114, 101, 110, 114, 112, 97, 114, 101, 110, 108, 98, 114, 97,
+    99, 101, 114, 98, 114, 97, 99, 101, 108, 98, 114, 97, 99, 107, 101, 116,
+    114, 98, 114, 97, 99, 107, 101, 116, 99, 111, 109, 109, 97, 99, 111, 108,
+    111, 110, 115, 101, 109, 105, 99, 111, 108, 111, 110, 100, 111, 116, 100, 111,
+    116, 100, 111, 116, 101, 113, 101, 113, 101, 113, 110, 101, 113, 108, 116, 108,
+    101, 103, 116, 103, 101, 112, 108, 117, 115, 109, 105, 110, 117, 115, 115, 116,
+    97, 114, 115, 108, 97, 115, 104, 112, 101, 114, 99, 101, 110, 116, 97, 114,
+    114, 111, 119, 102, 97, 116, 97, 114, 114, 111, 119, 107, 119, 95, 99, 111,
+    110, 115, 116, 107, 119, 95, 118, 97, 114, 107, 119, 95, 108, 101, 116, 107,
+    119, 95, 115, 116, 114, 117, 99, 116, 107, 119, 95, 101, 110, 117, 109, 107,
+    119, 95, 102, 110, 107, 119, 95, 105, 109, 112, 111, 114, 116, 107, 119, 95,
+    105, 102, 107, 119, 95, 101, 108, 115, 101, 107, 119, 95, 119, 104, 105, 108,
+    101, 107, 119, 95, 115, 119, 105, 116, 99, 104, 107, 119, 95, 114, 101, 116,
+    117, 114, 110, 107, 119, 95, 116, 114, 121, 107, 119, 95, 97, 115, 107, 119,
+    95, 97, 110, 100, 107, 119, 95, 111, 114, 107, 119, 95, 110, 111, 116, 107,
+]
+var kn_text1: [u8; 40] = [
+    119, 95, 116, 114, 117, 101, 107, 119, 95, 102, 97, 108, 115, 101, 107, 119,
+    95, 97, 115, 115, 101, 114, 116, 107, 119, 95, 116, 101, 115, 116, 105, 110,
+    118, 97, 108, 105, 100, 101, 111, 102,
+]
+
+fn knTextAt(i: i32): i32 {
+    if i < 256 {
+        return kn_text0[i] as i32
+    }
+    return kn_text1[i - 256] as i32
+}
+var kn_start: [i32; 52] = [
+    0, 5, 8, 13, 16, 22, 28, 34, 40, 48, 56, 61, 66, 75, 78, 84,
+    86, 90, 93, 95, 97, 99, 101, 105, 110, 114, 119, 126, 131, 139, 147, 153,
+    159, 168, 175, 180, 189, 194, 201, 209, 218, 227, 233, 238, 244, 249, 255, 262,
+    270, 279, 286, 293,
+]
+var kn_len: [i32; 52] = [
+    5, 3, 5, 3, 6, 6, 6, 6, 8, 8, 5, 5, 9, 3, 6, 2,
+    4, 3, 2, 2, 2, 2, 4, 5, 4, 5, 7, 5, 8, 8, 6, 6,
+    9, 7, 5, 9, 5, 7, 8, 9, 9, 6, 5, 6, 5, 6, 7, 8,
+    9, 7, 7, 3,
+]
+var kn_index: [i32; 52] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51,
+]
+
+var kn_kind: [TokKind; kn_COUNT]
+var kn_ready: bool = false
+
+fn setKn(i: i32, k: TokKind) {
+    kn_kind[i] = k
+}
+
+fn initKinds() {
+    if kn_ready {
+        return
+    }
+    kn_ready = true
+    setKn(0, TokKind.ident)
+    setKn(1, TokKind.int)
+    setKn(2, TokKind.fixed)
+    setKn(3, TokKind.str)
+    setKn(4, TokKind.lparen)
+    setKn(5, TokKind.rparen)
+    setKn(6, TokKind.lbrace)
+    setKn(7, TokKind.rbrace)
+    setKn(8, TokKind.lbracket)
+    setKn(9, TokKind.rbracket)
+    setKn(10, TokKind.comma)
+    setKn(11, TokKind.colon)
+    setKn(12, TokKind.semicolon)
+    setKn(13, TokKind.dot)
+    setKn(14, TokKind.dotdot)
+    setKn(15, TokKind.eq)
+    setKn(16, TokKind.eqeq)
+    setKn(17, TokKind.neq)
+    setKn(18, TokKind.lt)
+    setKn(19, TokKind.le)
+    setKn(20, TokKind.gt)
+    setKn(21, TokKind.ge)
+    setKn(22, TokKind.plus)
+    setKn(23, TokKind.minus)
+    setKn(24, TokKind.star)
+    setKn(25, TokKind.slash)
+    setKn(26, TokKind.percent)
+    setKn(27, TokKind.arrow)
+    setKn(28, TokKind.fatarrow)
+    setKn(29, TokKind.kw_const)
+    setKn(30, TokKind.kw_var)
+    setKn(31, TokKind.kw_let)
+    setKn(32, TokKind.kw_struct)
+    setKn(33, TokKind.kw_enum)
+    setKn(34, TokKind.kw_fn)
+    setKn(35, TokKind.kw_import)
+    setKn(36, TokKind.kw_if)
+    setKn(37, TokKind.kw_else)
+    setKn(38, TokKind.kw_while)
+    setKn(39, TokKind.kw_switch)
+    setKn(40, TokKind.kw_return)
+    setKn(41, TokKind.kw_try)
+    setKn(42, TokKind.kw_as)
+    setKn(43, TokKind.kw_and)
+    setKn(44, TokKind.kw_or)
+    setKn(45, TokKind.kw_not)
+    setKn(46, TokKind.kw_true)
+    setKn(47, TokKind.kw_false)
+    setKn(48, TokKind.kw_assert)
+    setKn(49, TokKind.kw_test)
+    setKn(50, TokKind.invalid)
+    setKn(51, TokKind.eof)
+}
+
+fn isAlpha(c: i32): bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+}
+
+fn isDigit(c: i32): bool {
+    return c >= 48 and c <= 57
+}
+
+fn isAlnum(c: i32): bool {
+    return isAlpha(c) or isDigit(c)
+}
+
+fn kwLookup(start: i32, len: i32): TokKind {
+    initKinds()
+    var i = 0
+    while i < kw_COUNT {
+        if kw_len[i] == len {
+            var j = 0
+            var ok = true
+            while j < len {
+                if (kw_text[kw_start[i] + j] as i32) != (lex_src[start + j] as i32) {
+                    ok = false
+                }
+                j = j + 1
+            }
+            if ok {
+                return kn_kind[kw_kind[i]]
+            }
+        }
+        i = i + 1
+    }
+    return TokKind.ident
+}
+
+// returns false on an unterminated block comment
+fn skipWs(): bool {
+    while lex_pos < lex_len {
+        let c = lex_src[lex_pos] as i32
+        if c == 32 or c == 9 or c == 13 {
+            lex_pos = lex_pos + 1
+        } else if c == 10 {
+            lex_line = lex_line + 1
+            lex_pos = lex_pos + 1
+        } else if c == 47 and lex_pos + 1 < lex_len and (lex_src[lex_pos + 1] as i32) == 47 {
+            while lex_pos < lex_len and (lex_src[lex_pos] as i32) != 10 {
+                lex_pos = lex_pos + 1
+            }
+        } else if c == 47 and lex_pos + 1 < lex_len and (lex_src[lex_pos + 1] as i32) == 42 {
+            lex_pos = lex_pos + 2
+            while lex_pos + 1 < lex_len and not ((lex_src[lex_pos] as i32) == 42 and (lex_src[lex_pos + 1] as i32) == 47) {
+                if (lex_src[lex_pos] as i32) == 10 {
+                    lex_line = lex_line + 1
+                }
+                lex_pos = lex_pos + 1
+            }
+            if lex_pos + 1 >= lex_len {
+                lex_pos = lex_len
+                return false
+            }
+            lex_pos = lex_pos + 2
+        } else {
+            return true
+        }
+    }
+    return true
+}
+
+fn scan() {
+    if lex_pos >= lex_len {
+        setTok(TokKind.eof, lex_pos, 0 )
+return
+    }
+    let start = lex_pos
+    let c = lex_src[lex_pos] as i32
+
+    if isAlpha(c) or c == 95 {
+        while lex_pos < lex_len and (isAlnum(lex_src[lex_pos] as i32) or (lex_src[lex_pos] as i32) == 95) {
+            lex_pos = lex_pos + 1
+        }
+        let k = kwLookup(start, lex_pos - start)
+        setTok(k, start, lex_pos - start )
+return
+    }
+
+    if isDigit(c) {
+        var base = 10
+        if c == 48 and lex_pos + 1 < lex_len and ((lex_src[lex_pos + 1] as i32) == 120 or (lex_src[lex_pos + 1] as i32) == 88) {
+            base = 16
+            lex_pos = lex_pos + 2
+        } else if c == 48 and lex_pos + 1 < lex_len and ((lex_src[lex_pos + 1] as i32) == 98 or (lex_src[lex_pos + 1] as i32) == 66) {
+            base = 2
+            lex_pos = lex_pos + 2
+        }
+        var hi = 0
+        var lo = 0
+        var over = false
+        var stop = false
+        while lex_pos < lex_len and not stop {
+            let d = lex_src[lex_pos] as i32
+            if d == 95 {
+                lex_pos = lex_pos + 1
+            } else {
+                var digit = -1
+                if d >= 48 and d <= 57 {
+                    digit = d - 48
+                } else if d >= 97 and d <= 102 {
+                    digit = d - 97 + 10
+                } else if d >= 65 and d <= 70 {
+                    digit = d - 65 + 10
+                }
+                if digit < 0 or digit >= base {
+                    stop = true
+                } else {
+                    lo = lo * base + digit
+                    hi = hi * base + lo / 65536
+                    lo = lo % 65536
+                    if hi > 65535 {
+                        hi = 65535
+                        lo = 65535
+                        over = true
+                    }
+                    lex_pos = lex_pos + 1
+                }
+            }
+        }
+        finishNumber(start, base, hi, lo, over)
+        return
+    }
+
+    if c == 34 {
+        lex_pos = lex_pos + 1
+        let sstart = lex_pos
+        while lex_pos < lex_len and (lex_src[lex_pos] as i32) != 34 {
+            if (lex_src[lex_pos] as i32) == 92 and lex_pos + 1 < lex_len {
+                lex_pos = lex_pos + 1
+            }
+            if (lex_src[lex_pos] as i32) == 10 {
+                lex_line = lex_line + 1
+            }
+            lex_pos = lex_pos + 1
+        }
+        if lex_pos >= lex_len {
+            setTok(TokKind.invalid, 0, 0)
+tk_msg = 2 
+return
+        }
+        let rawlen = lex_pos - sstart
+        lex_pos = lex_pos + 1
+        setTok(TokKind.str, sstart, rawlen )
+return
+    }
+
+    lex_pos = lex_pos + 1
+    if c == 40 {
+        setTok(TokKind.lparen, start, 1 )
+return
+    }
+    if c == 41 {
+        setTok(TokKind.rparen, start, 1 )
+return
+    }
+    if c == 123 {
+        setTok(TokKind.lbrace, start, 1 )
+return
+    }
+    if c == 125 {
+        setTok(TokKind.rbrace, start, 1 )
+return
+    }
+    if c == 91 {
+        setTok(TokKind.lbracket, start, 1 )
+return
+    }
+    if c == 93 {
+        setTok(TokKind.rbracket, start, 1 )
+return
+    }
+    if c == 43 {
+        setTok(TokKind.plus, start, 1 )
+return
+    }
+    if c == 42 {
+        setTok(TokKind.star, start, 1 )
+return
+    }
+    if c == 47 {
+        setTok(TokKind.slash, start, 1 )
+return
+    }
+    if c == 37 {
+        setTok(TokKind.percent, start, 1 )
+return
+    }
+    if c == 44 {
+        setTok(TokKind.comma, start, 1 )
+return
+    }
+    if c == 58 {
+        setTok(TokKind.colon, start, 1 )
+return
+    }
+    if c == 59 {
+        setTok(TokKind.semicolon, start, 1 )
+return
+    }
+    if c == 45 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 62 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.arrow, start, 2 )
+return
+        }
+        setTok(TokKind.minus, start, 1 )
+return
+    }
+    if c == 46 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 46 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.dotdot, start, 2 )
+return
+        }
+        setTok(TokKind.dot, start, 1 )
+return
+    }
+    if c == 61 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 61 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.eqeq, start, 2 )
+return
+        }
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 62 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.fatarrow, start, 2 )
+return
+        }
+        setTok(TokKind.eq, start, 1 )
+return
+    }
+    if c == 33 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 61 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.neq, start, 2 )
+return
+        }
+        setTok(TokKind.invalid, start, 1 )
+return
+    }
+    if c == 60 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 61 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.le, start, 2 )
+return
+        }
+        setTok(TokKind.lt, start, 1 )
+return
+    }
+    if c == 62 {
+        if lex_pos < lex_len and (lex_src[lex_pos] as i32) == 61 {
+            lex_pos = lex_pos + 1
+            setTok(TokKind.ge, start, 2 )
+return
+        }
+        setTok(TokKind.gt, start, 1 )
+return
+    }
+    setTok(TokKind.invalid, start, 1 )
+return
+}
+
+fn finishNumber(start: i32, base: i32, hi: i32, lo: i32, over: bool) {
+    if base == 10 and lex_pos < lex_len and (lex_src[lex_pos] as i32) == 46 and
+        lex_pos + 1 < lex_len and isDigit(lex_src[lex_pos + 1] as i32)
+    {
+        lex_pos = lex_pos + 1
+        var frac = 0
+        var digits = 0
+        while lex_pos < lex_len and isDigit(lex_src[lex_pos] as i32) {
+            if digits < 4 {
+                frac = frac * 10 + ((lex_src[lex_pos] as i32) - 48)
+            }
+            digits = digits + 1
+            lex_pos = lex_pos + 1
+        }
+        while digits < 4 {
+            frac = frac * 10
+            digits = digits + 1
+        }
+        if hi > 32767 {
+            setTok(TokKind.invalid, start, lex_pos - start )
+return
+        }
+        let val = hi * 65536 + lo
+        let frac_part = frac * 65536 / 10000
+        if frac_part > 2147483647 - val * 65536 {
+            setTok(TokKind.invalid, start, lex_pos - start )
+return
+        }
+        let scaled = val * 65536 + frac_part
+        setTok(TokKind.fixed, start, lex_pos - start)
+tk_fixed = scaled 
+return
+    }
+    if base == 10 {
+        if hi > 32768 or (hi == 32768 and lo != 0) {
+            setTok(TokKind.invalid, start, lex_pos - start )
+return
+        }
+    } else {
+        if over {
+            setTok(TokKind.invalid, start, lex_pos - start )
+return
+        }
+    }
+    var raw = 0
+    if hi >= 32768 {
+        if hi == 32768 {
+            raw = 0x80000000 + lo
+        } else {
+            raw = (0 - (65536 - hi) * 65536) + lo
+        }
+    } else {
+        raw = hi * 65536 + lo
+    }
+    setTok(TokKind.int, start, lex_pos - start)
+tk_int = raw 
+return
+}
+
+fn lexNext() {
+    let closed = skipWs()
+    let start_line = lex_line
+    if closed {
+        scan()
+    } else {
+        setTok(TokKind.invalid, 0, 0)
+        tk_msg = 1
+    }
+    tk_line = start_line
+}
+
+// ---- token dump ----
+
+fn bufMsg(n: i32) {
+    var i = 0
+    // "unterminated comment" and "unterminated string" share the prefix
+    let prefix = "unterminated "
+    while i < 13 {
+        buf_byte(prefix[i] as i32)
+        i = i + 1
+    }
+    if n == 1 {
+        let word = "comment"
+        i = 0
+        while i < 7 {
+            buf_byte(word[i] as i32)
+            i = i + 1
+        }
+    } else {
+        let word = "string"
+        i = 0
+        while i < 6 {
+            buf_byte(word[i] as i32)
+            i = i + 1
+        }
+    }
+}
+
+fn bufKindName(k: TokKind) {
+    initKinds()
+    var i = 0
+    var idx = -1
+    while i < kn_COUNT {
+        if kn_kind[i] == k {
+            idx = i
+        }
+        i = i + 1
+    }
+    if idx >= 0 {
+        let s = kn_start[idx]
+        var j = 0
+        while j < kn_len[idx] {
+            buf_byte(knTextAt(s + j))
+            j = j + 1
+        }
+    }
+}
+
+var dump_started: bool = false
+
+fn dumpToken() {
+    if dump_started {
+        buf_byte(10)
+    }
+    dump_started = true
+    buf_i32(tk_line)
+    buf_byte(32)
+    bufKindName(tk_kind)
+    buf_byte(32)
+    if tk_msg != 0 {
+        bufMsg(tk_msg)
+    } else {
+        var j = 0
+        while j < tk_len {
+            buf_byte(lex_src[tk_start + j] as i32)
+            j = j + 1
+        }
+    }
+}

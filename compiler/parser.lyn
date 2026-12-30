@@ -1,0 +1,1695 @@
+// parser.lyn: declarations and types (milestone M3 of the bootstrap plan).
+// Port of lync.zig: Parser state, advance/expect (lines 511 to 620),
+// parseType, parseLitConst, parseStructDef, parseEnumDef (lines 762 to 1010),
+// skipBody, parseParams, addFunc, parseFnDecl, parseTestDecl, parseConstDecl,
+// parseTopLevel (lines 2039 to 2170).
+//
+// Lyn has no arrays of structs, so every pool that lync.zig keeps as an
+// ArrayList of records is stored here as one array per field (structure of
+// arrays). Ty and Const values are copied in and out with the *GetTy/*SetTy
+// helpers below.
+//
+// Not yet ported: parseTopVar (needs parseExpr, M5) fails with Unsupported;
+// parseImport (needs a second source buffer, M4) fails with ImportFailed.
+//
+// Errors are a global (p_err), like the lexer state: Zig returns ParseError
+// from every call, here each function sets p_err and callers check hasErr().
+
+import "lex"
+import "ast"
+import "parse_stmt"
+
+enum PErr {
+    ok,
+    unexpected_token,
+    undefined_variable,
+    redefined_name,
+    undefined_type,
+    used_before_declaration,
+    expected_name,
+    expected_string,
+    expected_type,
+    expected_expr,
+    unknown_field,
+    unknown_member,
+    duplicate_field,
+    not_an_array,
+    not_a_function,
+    not_a_struct,
+    not_assignable,
+    type_mismatch,
+    wrong_arity,
+    bad_return,
+    number_out_of_range,
+    assign_to_immutable,
+    string_too_long,
+    unreachable_arm,
+    import_failed,
+    too_complex,
+    bad_placeholder,
+    out_of_memory,
+    unsupported,
+}
+
+var p_err: PErr = PErr.ok
+
+fn fail(e: PErr) {
+    if p_err == PErr.ok {
+        p_err = e
+    }
+}
+
+fn hasErr(): bool {
+    return p_err != PErr.ok
+}
+
+// ---------------------------------------------------------------------------
+// capacities. Every pool is a fixed global array; running out is an error
+// (TooComplex), never a crash.
+
+const CAP_STRUCT = 128
+const CAP_FIELD = 1024
+const CAP_ENUM = 64
+const CAP_MEMBER = 1024
+const CAP_SIG = 512
+const CAP_PARAM = 1024
+const CAP_GLOBAL = 256
+const CAP_CONSTDEF = 512
+const CAP_ITEM = 1024
+const CAP_NAME = 60000
+const CAP_STR = 48000
+
+// ---------------------------------------------------------------------------
+// names. A name is one i32: offset * 32768 + length into np (32768 keeps
+// the product inside i32 up to 65535 bytes; the name pool is 48000). Interned text
+// lives for the whole parse, so tokens from the source are copied in.
+
+var np: [u8; CAP_NAME]
+var np_len: i32 = 0
+
+fn nPack(off: i32, len: i32): i32 {
+    return off * 32768 + len
+}
+
+fn nOff(p: i32): i32 {
+    return p / 32768
+}
+
+fn nLen(p: i32): i32 {
+    return p % 32768
+}
+
+var tmp_name: [u8; 1024]
+var tmp_n: i32 = 0
+
+// copy tmp_name[0..tmp_n] into the name pool
+fn internTmp(): i32 {
+    if np_len + tmp_n > CAP_NAME {
+        fail(PErr.too_complex)
+        return nPack(0, 0)
+    }
+    let off = np_len
+    var i = 0
+    while i < tmp_n {
+        np[np_len] = tmp_name[i]
+        np_len = np_len + 1
+        i = i + 1
+    }
+    return nPack(off, tmp_n)
+}
+
+// copy the current token text into the name pool
+fn internTok(): i32 {
+    if np_len + tk_len > CAP_NAME {
+        fail(PErr.too_complex)
+        return nPack(0, 0)
+    }
+    let off = np_len
+    var i = 0
+    while i < tk_len {
+        np[np_len] = lex_src[tk_start + i]
+        np_len = np_len + 1
+        i = i + 1
+    }
+    return nPack(off, tk_len)
+}
+
+fn tokIsName(p: i32): bool {
+    let len = nLen(p)
+    if tk_len != len {
+        return false
+    }
+    let off = nOff(p)
+    var i = 0
+    while i < len {
+        if np[off + i] != lex_src[tk_start + i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn nameIsName(a: i32, b: i32): bool {
+    let len = nLen(a)
+    if len != nLen(b) {
+        return false
+    }
+    let oa = nOff(a)
+    let ob = nOff(b)
+    var i = 0
+    while i < len {
+        if np[oa + i] != np[ob + i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// "__init" is reserved: lync.zig compares the name text with a literal
+fn nameIsInit(p: i32): bool {
+    if nLen(p) != 6 {
+        return false
+    }
+    let w = "__init"
+    let off = nOff(p)
+    var i = 0
+    while i < 6 {
+        if np[off + i] != w[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// the eight simple type names, interned once by initWords()
+var tyw_text: [u8; 33] = "i32u32u16u8boolfixedfixed32handle"
+var tyw_start: [i32; 8] = [0, 3, 6, 9, 11, 15, 20, 27]
+var tyw_len: [i32; 8] = [3, 3, 3, 2, 4, 5, 7, 6]
+var w_ty: [i32; 8]
+var words_ready: bool = false
+
+fn initWords() {
+    if words_ready {
+        return
+    }
+    words_ready = true
+    var i = 0
+    while i < 8 {
+        let off = np_len
+        let st = tyw_start[i]
+        let ln = tyw_len[i]
+        var j = 0
+        while j < ln {
+            np[np_len] = tyw_text[st + j]
+            np_len = np_len + 1
+            j = j + 1
+        }
+        w_ty[i] = nPack(off, ln)
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parser state. The lexer keeps the current token in globals; the parser adds
+// p_last_line, the line of the previous token (Zig's Pos.last_line).
+
+var p_last_line: i32 = 0
+
+fn advance() {
+    p_last_line = tk_line
+    lexNext()
+}
+
+fn expect(k: TokKind) {
+    if tk_kind != k {
+        fail(PErr.unexpected_token)
+        return
+    }
+    advance()
+}
+
+fn sameLine(): bool {
+    return tk_line == p_last_line
+}
+
+// ---------------------------------------------------------------------------
+// string literals. expectString() unescapes the current token into esc_buf
+// and returns its length; the buffer is reused by the next expectString, so
+// callers copy out of it before parsing anything else.
+
+var esc_buf: [u8; 1024]
+var esc_n: i32 = 0
+
+fn expectString(): i32 {
+    if tk_kind != TokKind.str {
+        fail(PErr.expected_string)
+        return 0
+    }
+    esc_n = 0
+    var i = 0
+    while i < tk_len and esc_n < 1024 {
+        let c = lex_src[tk_start + i] as i32
+        if c == 92 and i + 1 < tk_len {
+            i = i + 1
+            let e = lex_src[tk_start + i] as i32
+            var out = e
+            if e == 110 {
+                out = 10
+            } else if e == 116 {
+                out = 9
+            } else if e == 114 {
+                out = 13
+            } else if e == 48 {
+                out = 0
+            }
+            esc_buf[esc_n] = out as u8
+        } else {
+            esc_buf[esc_n] = c as u8
+        }
+        esc_n = esc_n + 1
+        i = i + 1
+    }
+    advance()
+    return esc_n
+}
+
+// string constants live in their own byte pool
+var sp: [u8; CAP_STR]
+var sp_len: i32 = 0
+
+fn strConst(n: i32): Const {
+    if sp_len + n > CAP_STR {
+        fail(PErr.too_complex)
+        return constStr(0, 0)
+    }
+    let off = sp_len
+    var i = 0
+    while i < n {
+        sp[sp_len] = esc_buf[i]
+        sp_len = sp_len + 1
+        i = i + 1
+    }
+    return constStr(off, n)
+}
+
+// ---------------------------------------------------------------------------
+// pools
+
+// structs
+var sd_name: [i32; CAP_STRUCT]
+var sd_field_start: [i32; CAP_STRUCT]
+var sd_field_count: [i32; CAP_STRUCT]
+var sd_size: [u32; CAP_STRUCT]
+var n_structs: i32 = 0
+
+// fields
+var fd_name: [i32; CAP_FIELD]
+var fd_ty_kind: [TyKind; CAP_FIELD]
+var fd_ty_id: [u32; CAP_FIELD]
+var fd_ty_len: [u32; CAP_FIELD]
+var fd_el_kind: [ScalarKind; CAP_FIELD]
+var fd_el_id: [u32; CAP_FIELD]
+var fd_offset: [u32; CAP_FIELD]
+var fd_has_def: [bool; CAP_FIELD]
+var fd_def_kind: [ConstKind; CAP_FIELD]
+var fd_def_i: [i32; CAP_FIELD]
+var fd_def_off: [i32; CAP_FIELD]
+var fd_def_len: [i32; CAP_FIELD]
+var fd_def_b: [bool; CAP_FIELD]
+var n_fields: i32 = 0
+
+fn fdSetTy(i: i32, t: Ty) {
+    fd_ty_kind[i] = t.kind
+    fd_ty_id[i] = t.id
+    fd_ty_len[i] = t.arr_len
+    fd_el_kind[i] = t.elem.kind
+    fd_el_id[i] = t.elem.enum_id
+}
+
+fn fdGetTy(i: i32): Ty {
+    return Ty{ kind: fd_ty_kind[i], id: fd_ty_id[i], arr_len: fd_ty_len[i], elem: Scalar{ kind: fd_el_kind[i], enum_id: fd_el_id[i] } }
+}
+
+fn fdSetDef(i: i32, c: Const) {
+    fd_def_kind[i] = c.kind
+    fd_def_i[i] = c.i
+    fd_def_off[i] = c.s_off
+    fd_def_len[i] = c.s_len
+    fd_def_b[i] = c.b
+}
+
+fn fdGetDef(i: i32): Const {
+    return Const{ kind: fd_def_kind[i], i: fd_def_i[i], s_off: fd_def_off[i], s_len: fd_def_len[i], b: fd_def_b[i] }
+}
+
+// enums and their members
+var ed_name: [i32; CAP_ENUM]
+var ed_member_start: [i32; CAP_ENUM]
+var ed_member_count: [i32; CAP_ENUM]
+var n_enums: i32 = 0
+var em_name: [i32; CAP_MEMBER]
+var n_members: i32 = 0
+
+// function signatures
+var sg_name: [i32; CAP_SIG]
+var sg_pstart: [i32; CAP_SIG]
+var sg_pcount: [i32; CAP_SIG]
+var sg_has_ret: [bool; CAP_SIG]
+var sg_ret_kind: [TyKind; CAP_SIG]
+var sg_ret_id: [u32; CAP_SIG]
+var sg_ret_len: [u32; CAP_SIG]
+var sg_ret_el_kind: [ScalarKind; CAP_SIG]
+var sg_ret_el_id: [u32; CAP_SIG]
+var n_sigs: i32 = 0
+
+fn sgSetRet(i: i32, t: Ty) {
+    sg_ret_kind[i] = t.kind
+    sg_ret_id[i] = t.id
+    sg_ret_len[i] = t.arr_len
+    sg_ret_el_kind[i] = t.elem.kind
+    sg_ret_el_id[i] = t.elem.enum_id
+}
+
+fn sgGetRet(i: i32): Ty {
+    return Ty{ kind: sg_ret_kind[i], id: sg_ret_id[i], arr_len: sg_ret_len[i], elem: Scalar{ kind: sg_ret_el_kind[i], enum_id: sg_ret_el_id[i] } }
+}
+
+// params
+var pr_name: [i32; CAP_PARAM]
+var pr_ty_kind: [TyKind; CAP_PARAM]
+var pr_ty_id: [u32; CAP_PARAM]
+var pr_ty_len: [u32; CAP_PARAM]
+var pr_el_kind: [ScalarKind; CAP_PARAM]
+var pr_el_id: [u32; CAP_PARAM]
+var n_params: i32 = 0
+
+fn prSetTy(i: i32, t: Ty) {
+    pr_ty_kind[i] = t.kind
+    pr_ty_id[i] = t.id
+    pr_ty_len[i] = t.arr_len
+    pr_el_kind[i] = t.elem.kind
+    pr_el_id[i] = t.elem.enum_id
+}
+
+fn prGetTy(i: i32): Ty {
+    return Ty{ kind: pr_ty_kind[i], id: pr_ty_id[i], arr_len: pr_ty_len[i], elem: Scalar{ kind: pr_el_kind[i], enum_id: pr_el_id[i] } }
+}
+
+// globals and const defs
+var gl_name: [i32; CAP_GLOBAL]
+var gl_ty_kind: [TyKind; CAP_GLOBAL]
+var gl_ty_id: [u32; CAP_GLOBAL]
+var gl_ty_len: [u32; CAP_GLOBAL]
+var gl_el_kind: [ScalarKind; CAP_GLOBAL]
+var gl_el_id: [u32; CAP_GLOBAL]
+var gl_slot: [u16; CAP_GLOBAL]
+var gl_is_var: [bool; CAP_GLOBAL]
+var n_globals: i32 = 0
+
+var cd_name: [i32; CAP_CONSTDEF]
+var cd_kind: [ConstKind; CAP_CONSTDEF]
+var cd_i: [i32; CAP_CONSTDEF]
+var cd_off: [i32; CAP_CONSTDEF]
+var cd_len: [i32; CAP_CONSTDEF]
+var cd_b: [bool; CAP_CONSTDEF]
+var n_constdefs: i32 = 0
+
+fn cdSetVal(i: i32, c: Const) {
+    cd_kind[i] = c.kind
+    cd_i[i] = c.i
+    cd_off[i] = c.s_off
+    cd_len[i] = c.s_len
+    cd_b[i] = c.b
+}
+
+fn cdGetVal(i: i32): Const {
+    return Const{ kind: cd_kind[i], i: cd_i[i], s_off: cd_off[i], s_len: cd_len[i], b: cd_b[i] }
+}
+
+// items: the functions to compile in phase 2, with the lexer state at the
+// start of their body (Zig's Item = { idx, pos })
+var item_idx: [i32; CAP_ITEM]
+var it_lex_pos: [i32; CAP_ITEM]
+var it_lex_line: [i32; CAP_ITEM]
+var it_tk_kind: [TokKind; CAP_ITEM]
+var it_tk_start: [i32; CAP_ITEM]
+var it_tk_len: [i32; CAP_ITEM]
+var it_tk_int: [i32; CAP_ITEM]
+var it_tk_fixed: [i32; CAP_ITEM]
+var it_tk_msg: [i32; CAP_ITEM]
+var it_tk_line: [i32; CAP_ITEM]
+var it_last_line: [i32; CAP_ITEM]
+var it_off: [i32; CAP_ITEM]
+var it_len: [i32; CAP_ITEM]
+var n_items: i32 = 0
+
+fn posSaveAt(i: i32) {
+    it_lex_pos[i] = lex_pos
+    it_lex_line[i] = lex_line
+    it_tk_kind[i] = tk_kind
+    it_tk_start[i] = tk_start
+    it_tk_len[i] = tk_len
+    it_tk_int[i] = tk_int
+    it_tk_fixed[i] = tk_fixed
+    it_tk_msg[i] = tk_msg
+    it_tk_line[i] = tk_line
+    it_last_line[i] = p_last_line
+    it_off[i] = cur_off
+    it_len[i] = cur_len
+}
+
+fn posRestoreFrom(i: i32) {
+    lex_pos = it_lex_pos[i]
+    lex_line = it_lex_line[i]
+    tk_kind = it_tk_kind[i]
+    tk_start = it_tk_start[i]
+    tk_len = it_tk_len[i]
+    tk_int = it_tk_int[i]
+    tk_fixed = it_tk_fixed[i]
+    tk_msg = it_tk_msg[i]
+    tk_line = it_tk_line[i]
+    p_last_line = it_last_line[i]
+}
+
+// ---------------------------------------------------------------------------
+// lookups. Each returns -1 (or false) when nothing matches. The *Tok forms
+// compare against the current token; the *Name forms against an interned
+// name.
+
+fn findStructName(p: i32): i32 {
+    var i = 0
+    while i < n_structs {
+        if nameIsName(sd_name[i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findStructTok(): i32 {
+    var i = 0
+    while i < n_structs {
+        if tokIsName(sd_name[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findEnumName(p: i32): i32 {
+    var i = 0
+    while i < n_enums {
+        if nameIsName(ed_name[i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findEnumTok(): i32 {
+    var i = 0
+    while i < n_enums {
+        if tokIsName(ed_name[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findSigName(p: i32): i32 {
+    var i = 0
+    while i < n_sigs {
+        if nameIsName(sg_name[i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findGlobalName(p: i32): i32 {
+    var i = 0
+    while i < n_globals {
+        if nameIsName(gl_name[i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findConstDefName(p: i32): i32 {
+    var i = 0
+    while i < n_constdefs {
+        if nameIsName(cd_name[i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn findConstDefTok(): i32 {
+    var i = 0
+    while i < n_constdefs {
+        if tokIsName(cd_name[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------------------
+// type helpers
+
+fn align4(v: u32): u32 {
+    return (v + 3) / 4 * 4
+}
+
+fn typeSize(t: Ty): u32 {
+    if t.kind == TyKind.struct_ {
+        return sd_size[t.id as i32]
+    }
+    if t.kind == TyKind.array {
+        return scalarSize(t.elem) * t.arr_len
+    }
+    if t.kind == TyKind.slice {
+        return 16
+    }
+    if t.kind == TyKind.void_ {
+        return 0
+    }
+    return scalarSize(tyScalar(t))
+}
+
+// ---------------------------------------------------------------------------
+// parseType
+
+fn parseType(): Ty {
+    initWords()
+    if tk_kind == TokKind.ident {
+        // the eight simple names, then declared structs and enums
+        var k = -1
+        if tokIsName(w_ty[0]) {
+            k = 0
+        } else if tokIsName(w_ty[1]) {
+            k = 1
+        } else if tokIsName(w_ty[2]) {
+            k = 2
+        } else if tokIsName(w_ty[3]) {
+            k = 3
+        } else if tokIsName(w_ty[4]) {
+            k = 4
+        } else if tokIsName(w_ty[5]) {
+            k = 5
+        } else if tokIsName(w_ty[6]) {
+            k = 6
+        } else if tokIsName(w_ty[7]) {
+            k = 7
+        }
+        if k >= 0 {
+            advance()
+            return switch k {
+                0 => tyI32(),
+                1 => tyU32(),
+                2 => tyU16(),
+                3 => tyU8(),
+                4 => tyBool(),
+                5 => tyFixed(),
+                6 => tyFixed32(),
+                _ => tyHandle(),
+            }
+        }
+        let si = findStructTok()
+        if si >= 0 {
+            advance()
+            return tyStruct(si as u32)
+        }
+        let ei = findEnumTok()
+        if ei >= 0 {
+            advance()
+            return tyEnum(ei as u32)
+        }
+        fail(PErr.undefined_type)
+        return tyVoid()
+    }
+    if tk_kind == TokKind.lbracket {
+        advance()
+        let elem_ty = parseType()
+        if hasErr() {
+            return tyVoid()
+        }
+        let elem = tyScalar(elem_ty)
+        if elem.kind == ScalarKind.none {
+            fail(PErr.unsupported)
+            return tyVoid()
+        }
+        if tk_kind == TokKind.semicolon {
+            advance()
+            let c = parseLitConst()
+            if hasErr() {
+                return tyVoid()
+            }
+            if c.kind != ConstKind.i32 {
+                fail(PErr.expected_type)
+                return tyVoid()
+            }
+            if c.i < 0 or c.i > 60000 {
+                fail(PErr.number_out_of_range)
+                return tyVoid()
+            }
+            expect(TokKind.rbracket)
+            if hasErr() {
+                return tyVoid()
+            }
+            return tyArray(c.i as u32, elem)
+        }
+        expect(TokKind.rbracket)
+        if hasErr() {
+            return tyVoid()
+        }
+        return tySlice(elem)
+    }
+    fail(PErr.expected_type)
+    return tyVoid()
+}
+
+// ---------------------------------------------------------------------------
+// literals
+
+// true when the current int token is written in hex or binary
+fn tokIsBasePrefixed(): bool {
+    if tk_len < 2 {
+        return false
+    }
+    if (lex_src[tk_start] as i32) != 48 {
+        return false
+    }
+    let c = lex_src[tk_start + 1] as i32
+    return c == 120 or c == 88 or c == 98 or c == 66
+}
+
+// lync.zig keeps int_val as i64 and rejects decimals above 2^31-1 unless
+// negated. Here tk_int is i32, so the one decimal that wraps to INT_MIN
+// (2147483648) is recognised by its value.
+fn intLiteral(negate: bool): i32 {
+    let v = tk_int
+    let decimal = not tokIsBasePrefixed()
+    if decimal and not negate and v == 0x80000000 {
+        fail(PErr.number_out_of_range)
+        return 0
+    }
+    advance()
+    if negate {
+        if v == 0x80000000 {
+            return v
+        }
+        return 0 - v
+    }
+    return v
+}
+
+fn negateConst(c: Const): Const {
+    if c.kind == ConstKind.i32 {
+        if c.i == 0x80000000 {
+            fail(PErr.number_out_of_range)
+            return c
+        }
+        return constI32(0 - c.i)
+    }
+    if c.kind == ConstKind.fixed {
+        if c.i == 0x80000000 {
+            fail(PErr.number_out_of_range)
+            return c
+        }
+        return constFixed(0 - c.i)
+    }
+    fail(PErr.type_mismatch)
+    return c
+}
+
+// index of the named member of enum eidx, or sets UnknownMember
+fn expectMember(eidx: i32): i32 {
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return 0
+    }
+    let p = internTok()
+    advance()
+    let st = ed_member_start[eidx]
+    let cnt = ed_member_count[eidx]
+    var i = 0
+    while i < cnt {
+        if nameIsName(em_name[st + i], p) {
+            return i
+        }
+        i = i + 1
+    }
+    fail(PErr.unknown_member)
+    return 0
+}
+
+// a literal, a named constant or an enum member, optionally negated
+fn parseLitConst(): Const {
+    if tk_kind == TokKind.minus {
+        advance()
+        if tk_kind == TokKind.int {
+            return constI32(intLiteral(true))
+        }
+        let c = parseLitConst()
+        if hasErr() {
+            return c
+        }
+        return negateConst(c)
+    }
+    if tk_kind == TokKind.int {
+        return constI32(intLiteral(false))
+    }
+    if tk_kind == TokKind.fixed {
+        let v = tk_fixed
+        advance()
+        return constFixed(v)
+    }
+    if tk_kind == TokKind.kw_true {
+        advance()
+        return constBool(true)
+    }
+    if tk_kind == TokKind.kw_false {
+        advance()
+        return constBool(false)
+    }
+    if tk_kind == TokKind.str {
+        let n = expectString()
+        if hasErr() {
+            return constI32(0)
+        }
+        return strConst(n)
+    }
+    if tk_kind == TokKind.ident {
+        let ei = findEnumTok()
+        if ei >= 0 {
+            advance()
+            expect(TokKind.dot)
+            if hasErr() {
+                return constI32(0)
+            }
+            return constI32(expectMember(ei))
+        }
+        let ci = findConstDefTok()
+        if ci >= 0 {
+            let c = cdGetVal(ci)
+            advance()
+            return c
+        }
+        fail(PErr.expected_expr)
+        return constI32(0)
+    }
+    fail(PErr.expected_expr)
+    return constI32(0)
+}
+
+// ---------------------------------------------------------------------------
+// declarations
+
+fn parseStructDef() {
+    advance() // struct
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let sname = internTok()
+    advance()
+    if findStructName(sname) >= 0 {
+        fail(PErr.redefined_name)
+        return
+    }
+    expect(TokKind.lbrace)
+    if hasErr() {
+        return
+    }
+    let field_start = n_fields
+    var offset: u32 = 0
+    while tk_kind != TokKind.rbrace and tk_kind != TokKind.eof {
+        if tk_kind != TokKind.ident {
+            fail(PErr.expected_name)
+            return
+        }
+        let fname = internTok()
+        advance()
+        var dup = false
+        var j = field_start
+        while j < n_fields {
+            if nameIsName(fd_name[j], fname) {
+                dup = true
+            }
+            j = j + 1
+        }
+        if dup {
+            fail(PErr.duplicate_field)
+            return
+        }
+        expect(TokKind.colon)
+        if hasErr() {
+            return
+        }
+        let fty = parseType()
+        if hasErr() {
+            return
+        }
+        if fty.kind == TyKind.slice {
+            fail(PErr.unsupported) // a slice cannot be stored
+            return
+        }
+        var has_def = false
+        var def = constI32(0)
+        if tk_kind == TokKind.eq {
+            advance()
+            def = parseLitConst()
+            if hasErr() {
+                return
+            }
+            has_def = true
+        }
+        if n_fields >= CAP_FIELD {
+        fail(PErr.too_complex)
+            return
+        }
+        // a composite field is a nested object (16-byte header + payload),
+        // and headers hold u32s, so keep them 4-byte aligned
+        if isComposite(fty) {
+            offset = align4(offset)
+        }
+        let di = n_fields
+        fd_name[di] = fname
+        fdSetTy(di, fty)
+        fd_offset[di] = offset
+        fd_has_def[di] = has_def
+        fdSetDef(di, def)
+        n_fields = n_fields + 1
+        offset = offset + typeSize(fty)
+        if isComposite(fty) {
+            offset = offset + 16
+        }
+        if offset > 60000 {
+        fail(PErr.too_complex)
+            return
+        }
+        if tk_kind == TokKind.comma {
+            advance()
+        }
+    }
+    expect(TokKind.rbrace)
+    if hasErr() {
+        return
+    }
+    if n_structs >= CAP_STRUCT {
+        fail(PErr.too_complex)
+        return
+    }
+    let si = n_structs
+    sd_name[si] = sname
+    sd_field_start[si] = field_start
+    sd_field_count[si] = n_fields - field_start
+    sd_size[si] = align4(offset)
+    n_structs = n_structs + 1
+}
+
+fn parseEnumDef() {
+    advance() // enum
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let ename = internTok()
+    advance()
+    if findEnumName(ename) >= 0 {
+        fail(PErr.redefined_name)
+        return
+    }
+    expect(TokKind.lbrace)
+    if hasErr() {
+        return
+    }
+    let mstart = n_members
+    while tk_kind != TokKind.rbrace and tk_kind != TokKind.eof {
+        if tk_kind != TokKind.ident {
+            fail(PErr.expected_name)
+            return
+        }
+        if n_members >= CAP_MEMBER {
+        fail(PErr.too_complex)
+            return
+        }
+        em_name[n_members] = internTok()
+        n_members = n_members + 1
+        advance()
+        if tk_kind == TokKind.comma {
+            advance()
+        }
+    }
+    expect(TokKind.rbrace)
+    if hasErr() {
+        return
+    }
+    if n_enums >= CAP_ENUM {
+        fail(PErr.too_complex)
+        return
+    }
+    let ei = n_enums
+    ed_name[ei] = ename
+    ed_member_start[ei] = mstart
+    ed_member_count[ei] = n_members - mstart
+    n_enums = n_enums + 1
+}
+
+// number of params written by the last parseParams (its return is the start)
+var q_count: i32 = 0
+
+fn parseParams(): i32 {
+    expect(TokKind.lparen)
+    if hasErr() {
+        return 0
+    }
+    let start = n_params
+    while tk_kind != TokKind.rparen and tk_kind != TokKind.eof {
+        if tk_kind != TokKind.ident {
+            fail(PErr.expected_name)
+            return start
+        }
+        let pname = internTok()
+        advance()
+        expect(TokKind.colon)
+        if hasErr() {
+            return start
+        }
+        let pty = parseType()
+        if hasErr() {
+            return start
+        }
+        if pty.kind == TyKind.slice {
+            fail(PErr.unsupported)
+            return start
+        }
+        if n_params - start == max_params {
+            fail(PErr.wrong_arity)
+            return start
+        }
+        if n_params >= CAP_PARAM {
+        fail(PErr.too_complex)
+            return start
+        }
+        pr_name[n_params] = pname
+        prSetTy(n_params, pty)
+        n_params = n_params + 1
+        if tk_kind == TokKind.comma {
+            advance()
+        }
+    }
+    expect(TokKind.rparen)
+    q_count = n_params - start
+    return start
+}
+
+// skip a function body in phase 1; the body is compiled in phase 2
+fn skipBody() {
+    if tk_kind != TokKind.lbrace {
+        fail(PErr.unexpected_token)
+        return
+    }
+    var depth: i32 = 0
+    var go = true
+    while go and not hasErr() {
+        if tk_kind == TokKind.lbrace {
+            depth = depth + 1
+        } else if tk_kind == TokKind.rbrace {
+            depth = depth - 1
+            if depth == 0 {
+                advance()
+                return
+            }
+        } else if tk_kind == TokKind.eof {
+            fail(PErr.unexpected_token)
+            return
+        }
+        advance()
+    }
+}
+
+// record a signature and skip the body
+fn addFunc(name: i32, pstart: i32, pcount: i32, has_ret: bool, ret: Ty) {
+    if n_sigs >= CAP_SIG or n_items >= CAP_ITEM {
+        fail(PErr.too_complex)
+        return
+    }
+    let idx = n_sigs
+    sg_name[idx] = name
+    sg_pstart[idx] = pstart
+    sg_pcount[idx] = pcount
+    sg_has_ret[idx] = has_ret
+    sgSetRet(idx, ret)
+    n_sigs = n_sigs + 1
+    item_idx[n_items] = idx
+    posSaveAt(n_items)
+    n_items = n_items + 1
+    skipBody()
+}
+
+// phase 2: compile the body of every recorded function
+fn compileBodies() {
+    var i = 0
+    while i < n_items and not hasErr() {
+        let si = item_idx[i]
+        // the body may live in an imported file: load its source again
+        let rn = file_read(imp_p[it_off[i]..it_off[i] + it_len[i]], lex_src)
+        if rn < 0 {
+            fail(PErr.import_failed)
+            return
+        }
+        lex_len = rn
+        posRestoreFrom(i)
+        let pstart = sg_pstart[si]
+        let pcount = sg_pcount[si]
+        var rt = tyVoid()
+        if sg_has_ret[si] {
+            rt = sgGetRet(si)
+        }
+        fnBegin(rt)
+        scopeInit()
+        var k = 0
+        while k < pcount {
+            declare(pr_name[pstart + k], k, prGetTy(pstart + k), true)
+            k = k + 1
+        }
+        fs_next_local = pcount
+        fs_max_local = pcount
+        let res = parseBlock(false)
+        if hasErr() {
+            return
+        }
+        if not res.term {
+            if rt.kind != TyKind.void_ {
+                fail(PErr.bad_return)
+                return
+            }
+            emitOp(Op.ret)
+        }
+        finishFunc(si)
+        i = i + 1
+    }
+}
+
+// phase 1 then phase 2; __init holds the top-level var initialisers
+fn compileProgram() {
+    parseTopLevel()
+    if hasErr() {
+        return
+    }
+    var i = 0
+    while i < hu_n and not hasErr() {
+        if findSigName(hu_name[i]) >= 0 {
+            fail(PErr.used_before_declaration)
+            return
+        }
+        i = i + 1
+    }
+    if fs_code_n > 0 {
+        emitOp(Op.ret)
+        finishFunc(INIT_SLOT)
+    }
+    if hasErr() {
+        return
+    }
+    compileBodies()
+}
+
+fn parseFnDecl() {
+    advance() // fn
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let fname = internTok()
+    if findSigName(fname) >= 0 or nameIsInit(fname) {
+        fail(PErr.redefined_name)
+        return
+    }
+    advance()
+    let pstart = parseParams()
+    if hasErr() {
+        return
+    }
+    let pcount = q_count
+    var has_ret = false
+    var ret = tyVoid()
+    if tk_kind == TokKind.colon {
+        advance()
+        ret = parseType()
+        if hasErr() {
+            return
+        }
+        if ret.kind == TyKind.slice {
+            fail(PErr.unsupported)
+            return
+        }
+        has_ret = true
+    }
+    addFunc(fname, pstart, pcount, has_ret, ret)
+}
+
+fn tmpAppend(b: i32) {
+    if tmp_n < 1024 {
+        tmp_name[tmp_n] = b as u8
+        tmp_n = tmp_n + 1
+    }
+}
+
+fn tmpAppendInt(v: i32) {
+    // small positive suffix numbers only (2, 3, ...)
+    if v >= 10 {
+        tmpAppend(48 + v / 10)
+    }
+    tmpAppend(48 + v % 10)
+}
+
+// "test_<description>" lowercased, non-alphanumerics collapsed to '_', with
+// a numeric suffix if a function of that name already exists
+fn makeTestName(src_n: i32): i32 {
+    tmp_n = 0
+    let pre = "test_"
+    var i = 0
+    while i < 5 {
+        tmpAppend(pre[i] as i32)
+        i = i + 1
+    }
+    i = 0
+    while i < src_n {
+        var c = esc_buf[i] as i32
+        if c >= 65 and c <= 90 {
+            c = c + 32
+        }
+        if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) {
+            tmpAppend(c)
+        } else if tmp_n > 0 and (tmp_name[tmp_n - 1] as i32) != 95 {
+            tmpAppend(95)
+        }
+        i = i + 1
+    }
+    while tmp_n > 5 and (tmp_name[tmp_n - 1] as i32) == 95 {
+        tmp_n = tmp_n - 1
+    }
+    let base_len = tmp_n
+    var name = internTmp()
+    var num = 2
+    while findSigName(name) >= 0 {
+        tmp_n = base_len
+        tmpAppend(95)
+        tmpAppendInt(num)
+        num = num + 1
+        name = internTmp()
+    }
+    return name
+}
+
+fn parseTestDecl() {
+    advance() // test
+    if tk_kind != TokKind.str {
+        fail(PErr.expected_string)
+        return
+    }
+    let n = expectString()
+    if hasErr() {
+        return
+    }
+    let name = makeTestName(n)
+    if hasErr() {
+        return
+    }
+    addFunc(name, 0, 0, false, tyVoid())
+}
+
+fn parseConstDecl() {
+    advance() // const
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let name = internTok()
+    if findConstDefName(name) >= 0 or findGlobalName(name) >= 0 {
+        fail(PErr.redefined_name)
+        return
+    }
+    advance()
+    expect(TokKind.eq)
+    if hasErr() {
+        return
+    }
+    let c = parseLitConst()
+    if hasErr() {
+        return
+    }
+    if n_constdefs >= CAP_CONSTDEF {
+        fail(PErr.too_complex)
+        return
+    }
+    let di = n_constdefs
+    cd_name[di] = name
+    cdSetVal(di, c)
+    n_constdefs = n_constdefs + 1
+}
+
+// top-level var: a static global; its initialiser is emitted into __init
+fn parseTopVar() {
+    advance() // var
+    if tk_kind != TokKind.ident {
+        fail(PErr.expected_name)
+        return
+    }
+    let name = internTok()
+    advance()
+    if findGlobalName(name) >= 0 or findConstDefName(name) >= 0 {
+        fail(PErr.redefined_name)
+        return
+    }
+    var has_ty = false
+    var ty = tyVoid()
+    if tk_kind == TokKind.colon {
+        advance()
+        ty = parseType()
+        if hasErr() {
+            return
+        }
+        if ty.kind == TyKind.slice {
+            fail(PErr.unsupported)
+            return
+        }
+        has_ty = true
+    }
+    var t = tyVoid()
+    if tk_kind == TokKind.eq {
+        advance()
+        let e = parseExpr()
+        if hasErr() {
+            return
+        }
+        if has_ty {
+            coerce(e, ty)
+            if hasErr() {
+                return
+            }
+            t = ty
+        } else {
+            t = settle(e)
+            if hasErr() {
+                return
+            }
+            if t.kind == TyKind.void_ or t.kind == TyKind.slice {
+                fail(PErr.type_mismatch)
+                return
+            }
+        }
+        emitOwned(t, e)
+    } else {
+        if not has_ty {
+            fail(PErr.expected_type)
+            return
+        }
+        t = ty
+        emitZero(t)
+        if hasErr() {
+            return
+        }
+    }
+    if n_globals >= CAP_GLOBAL {
+        fail(PErr.too_complex)
+        return
+    }
+    let slot = n_globals
+    gl_name[slot] = name
+    gl_ty_kind[slot] = t.kind
+    gl_ty_id[slot] = t.id
+    gl_ty_len[slot] = t.arr_len
+    gl_el_kind[slot] = t.elem.kind
+    gl_el_id[slot] = t.elem.enum_id
+    gl_slot[slot] = slot as u16
+    gl_is_var[slot] = true
+    n_globals = n_globals + 1
+    emitOp(Op.gstore)
+    emit16(slot)
+}
+
+fn parseTopLevel() {
+    var go = true
+    while go and not hasErr() {
+        while tk_kind == TokKind.semicolon {
+            advance()
+        }
+        if tk_kind == TokKind.eof {
+            go = false
+        } else if tk_kind == TokKind.kw_struct {
+            parseStructDef()
+        } else if tk_kind == TokKind.kw_enum {
+            parseEnumDef()
+        } else if tk_kind == TokKind.kw_const {
+            parseConstDecl()
+        } else if tk_kind == TokKind.kw_var {
+            parseTopVar()
+        } else if tk_kind == TokKind.kw_fn {
+            parseFnDecl()
+        } else if tk_kind == TokKind.kw_test {
+            parseTestDecl()
+        } else if tk_kind == TokKind.kw_import {
+            parseImport()
+        } else {
+            fail(PErr.unexpected_token)
+        }
+    }
+}
+
+// start a fresh parse of the source already loaded in lex_src
+fn pInit() {
+    p_err = PErr.ok
+    p_last_line = 0
+    n_structs = 0
+    n_fields = 0
+    n_enums = 0
+    n_members = 0
+    n_sigs = 0
+    n_params = 0
+    n_globals = 0
+    n_constdefs = 0
+    n_items = 0
+    np_len = 0
+    sp_len = 0
+    lex_pos = 0
+    lex_line = 1
+    lexNext()
+    p_last_line = tk_line
+    initWords()
+    scopeInit()
+    nameInit()
+    hu_n = 0
+    emitInit()
+}
+
+// ---------------------------------------------------------------------------
+// dump driver. Text goes into lib/buf's buffer, byte by byte, as in lex.lyn.
+
+fn bufName(p: i32) {
+    let off = nOff(p)
+    var i = 0
+    while i < nLen(p) {
+        buf_byte(np[off + i] as i32)
+        i = i + 1
+    }
+}
+
+fn bufStrBytes(off: i32, len: i32) {
+    var i = 0
+    while i < len {
+        buf_byte(sp[off + i] as i32)
+        i = i + 1
+    }
+}
+
+fn bufScalar(s: Scalar) {
+    if s.kind == ScalarKind.i32 {
+        bufSimpleTy(0)
+    } else if s.kind == ScalarKind.u32 {
+        bufSimpleTy(1)
+    } else if s.kind == ScalarKind.u16 {
+        bufSimpleTy(2)
+    } else if s.kind == ScalarKind.u8 {
+        bufSimpleTy(3)
+    } else if s.kind == ScalarKind.bool_ {
+        bufSimpleTy(4)
+    } else if s.kind == ScalarKind.fixed {
+        bufSimpleTy(5)
+    } else if s.kind == ScalarKind.fixed32 {
+        bufSimpleTy(6)
+    } else if s.kind == ScalarKind.handle {
+        bufSimpleTy(7)
+    } else if s.kind == ScalarKind.enum_ {
+        buf_byte(101)
+        buf_byte(110)
+        buf_byte(117)
+        buf_byte(109)
+        buf_byte(46)
+        bufName(ed_name[s.enum_id as i32])
+    } else {
+        buf_byte(63)
+    }
+}
+
+// 0..7 print one of the eight simple type names
+fn bufSimpleTy(k: i32) {
+    initWords()
+    let off = nOff(w_ty[k])
+    var i = 0
+    while i < nLen(w_ty[k]) {
+        buf_byte(np[off + i] as i32)
+        i = i + 1
+    }
+}
+
+fn bufTy(t: Ty) {
+    if t.kind == TyKind.void_ {
+        buf_byte(118)
+        buf_byte(111)
+        buf_byte(105)
+        buf_byte(100)
+    } else if t.kind == TyKind.enum_ {
+        buf_byte(101)
+        buf_byte(110)
+        buf_byte(117)
+        buf_byte(109)
+        buf_byte(46)
+        bufName(ed_name[t.id as i32])
+    } else if t.kind == TyKind.struct_ {
+        buf_byte(115)
+        buf_byte(116)
+        buf_byte(114)
+        buf_byte(117)
+        buf_byte(99)
+        buf_byte(116)
+        buf_byte(46)
+        bufName(sd_name[t.id as i32])
+    } else if t.kind == TyKind.array {
+        buf_byte(91)
+        bufScalar(t.elem)
+        buf_byte(59)
+        buf_i32(t.arr_len as i32)
+        buf_byte(93)
+    } else if t.kind == TyKind.slice {
+        buf_byte(91)
+        bufScalar(t.elem)
+        buf_byte(93)
+    } else {
+        bufScalar(tyScalar(t))
+    }
+}
+
+fn bufConst(c: Const) {
+    if c.kind == ConstKind.i32 {
+        bufSimpleTy(0)
+        buf_byte(58)
+        buf_i32(c.i)
+    } else if c.kind == ConstKind.fixed {
+        bufSimpleTy(5)
+        buf_byte(58)
+        buf_i32(c.i)
+    } else if c.kind == ConstKind.fixed32 {
+        bufSimpleTy(6)
+        buf_byte(58)
+        buf_i32(c.i)
+    } else if c.kind == ConstKind.str {
+        buf_byte(115)
+        buf_byte(116)
+        buf_byte(114)
+        buf_byte(58)
+        buf_byte(34)
+        bufStrBytes(c.s_off, c.s_len)
+        buf_byte(34)
+    } else {
+        buf_byte(98)
+        buf_byte(58)
+        if c.b {
+            buf_byte(49)
+        } else {
+            buf_byte(48)
+        }
+    }
+}
+
+// error names, packed into two byte arrays (a literal holds at most 256)
+var en_text0: [u8; 256] = "okunexpected_tokenundefined_variableredefined_nameundefined_typeused_before_declarationexpected_nameexpected_stringexpected_typeexpected_exprunknown_fieldunknown_memberduplicate_fieldnot_an_arraynot_a_functionnot_a_structnot_assignabletype_mismatchwrong_ar"
+var en_text1: [u8; 144] = "itybad_returnnumber_out_of_rangeassign_to_immutablestring_too_longunreachable_armimport_failedtoo_complexbad_placeholderout_of_memoryunsupported"
+var en_start: [i32; 29] = [0, 2, 18, 36, 50, 64, 87, 100, 115, 128, 141, 154, 168, 183, 195, 209, 221, 235, 248, 259, 269, 288, 307, 322, 337, 350, 361, 376, 389]
+var en_len: [i32; 29] = [2, 16, 18, 14, 14, 23, 13, 15, 13, 13, 13, 14, 15, 12, 14, 12, 14, 13, 11, 10, 19, 19, 15, 15, 13, 11, 15, 13, 11]
+
+fn bufError(e: PErr) {
+    let pre = "error: "
+    var i = 0
+    while i < 7 {
+        buf_byte(pre[i] as i32)
+        i = i + 1
+    }
+    bufErrName(e)
+    buf_byte(10)
+}
+
+fn bufErrName(e: PErr) {
+    let idx = e as i32
+    let st = en_start[idx]
+    let ln = en_len[idx]
+    var i = 0
+    while i < ln {
+        if st + i < 256 {
+            buf_byte(en_text0[st + i] as i32)
+        } else {
+            buf_byte(en_text1[st + i - 256] as i32)
+        }
+        i = i + 1
+    }
+}
+
+// the M3 milestone check: the whole declaration set
+fn dumpProgram() {
+    buf_byte(115)
+    buf_byte(116)
+    buf_byte(114)
+    buf_byte(117)
+    buf_byte(99)
+    buf_byte(116)
+    buf_byte(115)
+    buf_byte(32)
+    buf_i32(n_structs)
+    buf_byte(10)
+    var i = 0
+    while i < n_structs {
+        buf_byte(32)
+        bufName(sd_name[i])
+        buf_byte(32)
+        buf_byte(115)
+        buf_byte(105)
+        buf_byte(122)
+        buf_byte(101)
+        buf_byte(61)
+        buf_i32(sd_size[i] as i32)
+        buf_byte(10)
+        let st = sd_field_start[i]
+        let cnt = sd_field_count[i]
+        var j = 0
+        while j < cnt {
+            let fi = st + j
+            buf_byte(32)
+            buf_byte(32)
+            bufName(fd_name[fi])
+            buf_byte(58)
+            bufTy(fdGetTy(fi))
+            buf_byte(64)
+            buf_i32(fd_offset[fi] as i32)
+            if fd_has_def[fi] {
+                buf_byte(61)
+                bufConst(fdGetDef(fi))
+            }
+            buf_byte(10)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    buf_byte(101)
+    buf_byte(110)
+    buf_byte(117)
+    buf_byte(109)
+    buf_byte(115)
+    buf_byte(32)
+    buf_i32(n_enums)
+    buf_byte(10)
+    i = 0
+    while i < n_enums {
+        buf_byte(32)
+        bufName(ed_name[i])
+        let st = ed_member_start[i]
+        let cnt = ed_member_count[i]
+        var j = 0
+        while j < cnt {
+            buf_byte(32)
+            bufName(em_name[st + j])
+            j = j + 1
+        }
+        buf_byte(10)
+        i = i + 1
+    }
+    buf_byte(99)
+    buf_byte(111)
+    buf_byte(110)
+    buf_byte(115)
+    buf_byte(116)
+    buf_byte(115)
+    buf_byte(32)
+    buf_i32(n_constdefs)
+    buf_byte(10)
+    i = 0
+    while i < n_constdefs {
+        buf_byte(32)
+        bufName(cd_name[i])
+        buf_byte(61)
+        bufConst(cdGetVal(i))
+        buf_byte(10)
+        i = i + 1
+    }
+    buf_byte(102)
+    buf_byte(110)
+    buf_byte(115)
+    buf_byte(32)
+    buf_i32(n_sigs)
+    buf_byte(10)
+    i = 0
+    while i < n_sigs {
+        buf_byte(32)
+        bufName(sg_name[i])
+        buf_byte(40)
+        let st = sg_pstart[i]
+        let cnt = sg_pcount[i]
+        var j = 0
+        while j < cnt {
+            if j > 0 {
+                buf_byte(44)
+            }
+            bufName(pr_name[st + j])
+            buf_byte(58)
+            bufTy(prGetTy(st + j))
+            j = j + 1
+        }
+        buf_byte(41)
+        if sg_has_ret[i] {
+            buf_byte(58)
+            bufTy(sgGetRet(i))
+        }
+        buf_byte(10)
+        i = i + 1
+    }
+    buf_byte(105)
+    buf_byte(116)
+    buf_byte(101)
+    buf_byte(109)
+    buf_byte(115)
+    buf_byte(32)
+    buf_i32(n_items)
+    buf_byte(10)
+    i = 0
+    while i < n_items {
+        buf_byte(32)
+        bufName(sg_name[item_idx[i]])
+        buf_byte(10)
+        i = i + 1
+    }
+}

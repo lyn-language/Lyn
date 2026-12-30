@@ -1,0 +1,10 @@
+var boot_count: i32 = 2
+var system_ready: bool = true
+
+fn main() {
+    boot_count = boot_count + 1
+    print_i32(boot_count)
+    if system_ready {
+        print_str("system ready")
+    }
+}

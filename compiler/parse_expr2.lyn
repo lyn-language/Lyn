@@ -1,0 +1,300 @@
+// parse_expr2.lyn: print formatting and try expressions (milestone M5,
+// split from parse_expr.lyn in M6 so each source file fits the 60000
+// element array limit of the bootstrap's own source buffer).
+
+import "lex"
+import "ast"
+import "parser"
+import "emit"
+import "parse_expr"
+
+// host call recorded while compiling __init (top-level var initialisers)
+const CAP_HOSTUSE = 64
+var hu_name: [i32; CAP_HOSTUSE]
+var hu_n: i32 = 0
+
+fn recordHostUse(name: i32) {
+    if hu_n < CAP_HOSTUSE {
+        hu_name[hu_n] = name
+        hu_n = hu_n + 1
+    }
+}
+
+// bitwise helper for the print fmt scanner
+fn isAlnumByte(c: i32): bool {
+    if c >= 48 and c <= 57 { return true }
+    if c >= 65 and c <= 90 { return true }
+    if c >= 97 and c <= 122 { return true }
+    return c == 95
+}
+
+fn isAlphaByte(c: i32): bool {
+    if c >= 65 and c <= 90 { return true }
+    if c >= 97 and c <= 122 { return true }
+    return c == 95
+}
+
+// global scratch buffers for parsePrintFmt
+var pf_raw: [u8; 1024]
+var pf_n: i32 = 0
+var pf_out: [u8; 1024]
+var pf_on: i32 = 0
+var pf_part_off: [i32; 16]
+var pf_part_len: [i32; 16]
+var pf_parts: i32 = 0
+
+fn pfPut(b: i32) {
+    if pf_on < 1024 {
+        pf_out[pf_on] = b as u8
+        pf_on = pf_on + 1
+    }
+}
+
+fn pfPack(off: i32, len: i32): i32 {
+    tmp_n = 0
+    var i = 0
+    while i < len and tmp_n < 1024 {
+        tmp_name[tmp_n] = pf_raw[off + i]
+        tmp_n = tmp_n + 1
+        i = i + 1
+    }
+    return internTmp()
+}
+
+// the format specifier for a placeholder value, or -1 when the type cannot
+// be printed inline
+fn placeholderSpec(t: Ty): i32 {
+    if t.kind == TyKind.i32 or t.kind == TyKind.u32 or t.kind == TyKind.u16 or t.kind == TyKind.u8 or t.kind == TyKind.handle or t.kind == TyKind.enum_ {
+        return 100
+    }
+    if t.kind == TyKind.bool_ {
+        return 98
+    }
+    if t.kind == TyKind.fixed or t.kind == TyKind.fixed32 {
+        return 102
+    }
+    if t.kind == TyKind.array {
+        if t.elem.kind == ScalarKind.u8 {
+            return 115
+        }
+    }
+    if t.kind == TyKind.slice {
+        if t.elem.kind == ScalarKind.u8 {
+            return 115
+        }
+    }
+    return -1
+}
+
+// print("x = {x}, vent={g.vent}"): every {name} or {name.field} is resolved
+// here, at compile time, loaded, and the template is rewritten for the VM.
+fn parsePrintFmt(): ExprResult {
+    let rn = expectString()
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    pf_n = rn
+    var i = 0
+    while i < rn and i < 1024 {
+        pf_raw[i] = esc_buf[i]
+        i = i + 1
+    }
+    pf_on = 0
+    var argc: i32 = 0
+    i = 0
+    while i < pf_n and not hasErr() {
+        let c = pf_raw[i] as i32
+        if c != 123 {
+            pfPut(c)
+            i = i + 1
+        } else if i + 1 < pf_n and (pf_raw[i + 1] as i32) == 123 {
+            pfPut(123)
+            pfPut(123)
+            i = i + 2
+        } else {
+            var close = -1
+            var j = i + 1
+            while j < pf_n and close < 0 {
+                if (pf_raw[j] as i32) == 125 {
+                    close = j
+                }
+                j = j + 1
+            }
+            if close < 0 {
+                fail(PErr.bad_placeholder)
+                return exprBasic(tyVoid())
+            }
+            let spec_off = i + 1
+            let spec_len = close - (i + 1)
+            i = close + 1
+            if spec_len == 0 {
+                fail(PErr.bad_placeholder)
+                return exprBasic(tyVoid())
+            }
+            // name, then any number of .field parts
+            pf_parts = 0
+            var at = 0
+            var go = true
+            while go and not hasErr() {
+                let start = at
+                while at < spec_len and isAlnumByte(pf_raw[spec_off + at] as i32) {
+                    at = at + 1
+                }
+                if at == start or not isAlphaByte(pf_raw[spec_off + start] as i32) {
+                    fail(PErr.bad_placeholder)
+                    return exprBasic(tyVoid())
+                }
+                if pf_parts >= 16 {
+        fail(PErr.too_complex)
+                    return exprBasic(tyVoid())
+                }
+                pf_part_off[pf_parts] = spec_off + start
+                pf_part_len[pf_parts] = at - start
+                pf_parts = pf_parts + 1
+                if at == spec_len {
+                    go = false
+                } else if (pf_raw[spec_off + at] as i32) != 46 {
+                    fail(PErr.bad_placeholder)
+                    return exprBasic(tyVoid())
+                } else {
+                    at = at + 1
+                }
+            }
+            if hasErr() {
+                return exprBasic(tyVoid())
+            }
+            var ty = tyVoid()
+            let base = pfPack(pf_part_off[0], pf_part_len[0])
+            let li = findLocalName(base)
+            if li >= 0 {
+                emitOp(Op.load)
+                emit16(lc_slot[li])
+                ty = lcTyAt(li)
+            } else {
+                let gi = findGlobalName(base)
+                if gi >= 0 {
+                    emitOp(Op.gload)
+                    emit16(gl_slot[gi] as i32)
+                    ty = glGetTy(gi)
+                } else {
+                    fail(PErr.undefined_variable)
+                    return exprBasic(tyVoid())
+                }
+            }
+            var pi = 1
+            while pi < pf_parts and not hasErr() {
+                if ty.kind != TyKind.struct_ {
+                    fail(PErr.not_a_struct)
+                    return exprBasic(tyVoid())
+                }
+                let fnm = pfPack(pf_part_off[pi], pf_part_len[pi])
+                let f = findFieldP(ty.id as i32, fnm)
+                if f < 0 {
+                    fail(PErr.unknown_field)
+                    return exprBasic(tyVoid())
+                }
+                emitFieldGet(f)
+                ty = fdGetTy(f)
+                pi = pi + 1
+            }
+            if hasErr() {
+                return exprBasic(tyVoid())
+            }
+            let spc = placeholderSpec(ty)
+            if spc < 0 {
+                fail(PErr.type_mismatch)
+                return exprBasic(tyVoid())
+            }
+            pfPut(123)
+            pfPut(spc)
+            pfPut(125)
+            argc = argc + 1
+            if argc > max_params {
+                fail(PErr.wrong_arity)
+                return exprBasic(tyVoid())
+            }
+        }
+    }
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    expect(TokKind.rparen)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    var k = 0
+    while k < pf_on {
+        esc_buf[k] = pf_out[k]
+        k = k + 1
+    }
+    let cidx = addConst(strConst(pf_on))
+    emitOp(Op.print_fmt)
+    emit32(cidx)
+    emitB(argc)
+    return exprBasic(tyVoid())
+}
+
+fn parseTryExpr(): ExprResult {
+    let e = parseUnary()
+    if hasErr() {
+        return e
+    }
+    if e.has_pending {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    if e.ty.kind != TyKind.struct_ {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    let si = e.ty.id as i32
+    let okf = findFieldP(si, n_ok)
+    if okf < 0 {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    if fdGetTy(okf).kind != TyKind.bool_ {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    let codef = findFieldP(si, n_code)
+    if codef < 0 {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    if fdGetTy(codef).kind != TyKind.enum_ {
+        fail(PErr.type_mismatch)
+        return e
+    }
+    if not inFunction() {
+        fail(PErr.bad_return)
+        return e
+    }
+    let rt = curRet()
+    if not tyEql(rt, e.ty) {
+        fail(PErr.bad_return)
+        return e
+    }
+    let tmp = newTemp()
+    emitOp(Op.store)
+    emit16(tmp)
+    emitOp(Op.load)
+    emit16(tmp)
+    emitFieldGet(okf)
+    let jfail = emitJump(Op.jz)
+    emitOp(Op.load)
+    emit16(tmp)
+    var val_ty = e.ty
+    let vf = findFieldP(si, n_value)
+    if vf >= 0 {
+        emitFieldGet(vf)
+        val_ty = fdGetTy(vf)
+    }
+    let jend = emitJump(Op.jmp)
+    patchJump(jfail)
+    emitOp(Op.load)
+    emit16(tmp)
+    emitOp(Op.ret)
+    patchJump(jend)
+    return exprBasic(val_ty)
+}

@@ -1,0 +1,1602 @@
+// parse_expr.lyn: expressions and their code emission (milestone M5).
+// Port of lync.zig lines 1001 to 1767: literal materialisation, coerce,
+// emitOwned, emitFieldSet/Default/Zero, binTypes and the precedence chain
+// parseOr down to parseTerm, parsePostfix, calls, builtins, print fmt and try.
+//
+// Parsing and emission stay interleaved, as in lync.zig. Errors are reported
+// through fail()/hasErr() and every function returns a dummy value on error.
+
+import "lex"
+import "ast"
+import "parser"
+import "emit"
+
+// ---------------------------------------------------------------------------
+// cached literal names (packed names in the parser's name pool)
+
+var n_ok: i32 = 0
+var n_code: i32 = 0
+var n_value: i32 = 0
+var n_print: i32 = 0
+var n_print_i32: i32 = 0
+var n_print_str: i32 = 0
+var n_fmt: i32 = 0
+
+fn litName(s: i32): i32 {
+    tmp_n = 0
+    var i = 0
+    var go = true
+    while go {
+        var c = 0
+        if s == 0 {
+            // ok
+            if i == 0 { c = 111 } else if i == 1 { c = 107 } else { go = false }
+        } else if s == 1 {
+            // code
+            if i == 0 { c = 99 } else if i == 1 { c = 111 } else if i == 2 { c = 100 } else if i == 3 { c = 101 } else { go = false }
+        } else if s == 2 {
+            // value
+            if i == 0 { c = 118 } else if i == 1 { c = 97 } else if i == 2 { c = 108 } else if i == 3 { c = 117 } else if i == 4 { c = 101 } else { go = false }
+        } else if s == 3 {
+            // print
+            if i == 0 { c = 112 } else if i == 1 { c = 114 } else if i == 2 { c = 105 } else if i == 3 { c = 110 } else if i == 4 { c = 116 } else { go = false }
+        } else if s == 4 {
+            // print_i32
+            if i == 0 { c = 112 } else if i == 1 { c = 114 } else if i == 2 { c = 105 } else if i == 3 { c = 110 } else if i == 4 { c = 116 } else if i == 5 { c = 95 } else if i == 6 { c = 105 } else if i == 7 { c = 51 } else if i == 8 { c = 50 } else { go = false }
+        } else if s == 5 {
+            // print_str
+            if i == 0 { c = 112 } else if i == 1 { c = 114 } else if i == 2 { c = 105 } else if i == 3 { c = 110 } else if i == 4 { c = 116 } else if i == 5 { c = 95 } else if i == 6 { c = 115 } else if i == 7 { c = 116 } else if i == 8 { c = 114 } else { go = false }
+        } else if s == 6 {
+            // fmt
+            if i == 0 { c = 102 } else if i == 1 { c = 109 } else if i == 2 { c = 116 } else { go = false }
+        } else {
+            // __init
+            if i == 0 { c = 95 } else if i == 1 { c = 95 } else if i == 2 { c = 105 } else if i == 3 { c = 110 } else if i == 4 { c = 105 } else if i == 5 { c = 116 } else { go = false }
+        }
+        if go {
+            tmp_name[tmp_n] = c as u8
+            tmp_n = tmp_n + 1
+            i = i + 1
+        }
+    }
+    return internTmp()
+}
+
+fn nameInit() {
+    n_ok = litName(0)
+    n_code = litName(1)
+    n_value = litName(2)
+    n_print = litName(3)
+    n_print_i32 = litName(4)
+    n_print_str = litName(5)
+    n_fmt = litName(6)
+}
+
+// "__init" as a packed name (used as the init function's name)
+fn initName(): i32 {
+    return litName(7)
+}
+
+// ---------------------------------------------------------------------------
+// scopes. A flat stack: lookup searches from the top, so shadowing works and
+// leaving a scope just truncates the table.
+
+const CAP_LOCAL = 512
+const CAP_SCOPE = 64
+
+var lc_name: [i32; CAP_LOCAL]
+var lc_slot: [i32; CAP_LOCAL]
+var lc_isvar: [bool; CAP_LOCAL]
+var lc_ty_kind: [TyKind; CAP_LOCAL]
+var lc_ty_id: [u32; CAP_LOCAL]
+var lc_ty_len: [u32; CAP_LOCAL]
+var lc_el_kind: [ScalarKind; CAP_LOCAL]
+var lc_el_id: [u32; CAP_LOCAL]
+var lc_n: i32 = 0
+var sc_mark: [i32; CAP_SCOPE]
+var sc_n: i32 = 0
+
+fn lcSetTy(i: i32, t: Ty) {
+    lc_ty_kind[i] = t.kind
+    lc_ty_id[i] = t.id
+    lc_ty_len[i] = t.arr_len
+    lc_el_kind[i] = t.elem.kind
+    lc_el_id[i] = t.elem.enum_id
+}
+
+fn lcTyAt(i: i32): Ty {
+    return Ty{ kind: lc_ty_kind[i], id: lc_ty_id[i], arr_len: lc_ty_len[i], elem: Scalar{ kind: lc_el_kind[i], enum_id: lc_el_id[i] } }
+}
+
+fn scopeInit() {
+    lc_n = 0
+    sc_n = 0
+}
+
+fn enterScope() {
+    if sc_n < CAP_SCOPE {
+        sc_mark[sc_n] = lc_n
+        sc_n = sc_n + 1
+    }
+}
+
+fn leaveScope() {
+    if sc_n > 0 {
+        sc_n = sc_n - 1
+        lc_n = sc_mark[sc_n]
+    }
+}
+
+fn declare(name: i32, slot: i32, t: Ty, is_var: bool) {
+    if lc_n >= CAP_LOCAL {
+        fail(PErr.too_complex)
+        return
+    }
+    lc_name[lc_n] = name
+    lc_slot[lc_n] = slot
+    lc_isvar[lc_n] = is_var
+    lcSetTy(lc_n, t)
+    lc_n = lc_n + 1
+}
+
+fn findLocalTok(): i32 {
+    var i = lc_n - 1
+    while i >= 0 {
+        if tokIsName(lc_name[i]) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn findLocalName(p: i32): i32 {
+    var i = lc_n - 1
+    while i >= 0 {
+        if nameIsName(lc_name[i], p) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn findGlobalTok(): i32 {
+    var i = 0
+    while i < n_globals {
+        if tokIsName(gl_name[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn glGetTy(i: i32): Ty {
+    return Ty{ kind: gl_ty_kind[i], id: gl_ty_id[i], arr_len: gl_ty_len[i], elem: Scalar{ kind: gl_el_kind[i], enum_id: gl_el_id[i] } }
+}
+
+fn findFieldP(si: i32, p: i32): i32 {
+    let base = sd_field_start[si]
+    let cnt = sd_field_count[si]
+    var i = 0
+    while i < cnt {
+        if nameIsName(fd_name[base + i], p) {
+            return base + i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn isValueName(p: i32): bool {
+    return findLocalName(p) >= 0 or findGlobalName(p) >= 0 or findConstDefName(p) >= 0
+}
+
+// look one token ahead without consuming it
+var pk_pos: i32 = 0
+var pk_line: i32 = 0
+var pk_kind: TokKind = TokKind.eof
+var pk_start: i32 = 0
+var pk_len: i32 = 0
+var pk_int: i32 = 0
+var pk_fixed: i32 = 0
+var pk_msg: i32 = 0
+var pk_tline: i32 = 0
+
+fn peekKind(): TokKind {
+    pk_pos = lex_pos
+    pk_line = lex_line
+    pk_kind = tk_kind
+    pk_start = tk_start
+    pk_len = tk_len
+    pk_int = tk_int
+    pk_fixed = tk_fixed
+    pk_msg = tk_msg
+    pk_tline = tk_line
+    lexNext()
+    let k = tk_kind
+    lex_pos = pk_pos
+    lex_line = pk_line
+    tk_kind = pk_kind
+    tk_start = pk_start
+    tk_len = pk_len
+    tk_int = pk_int
+    tk_fixed = pk_fixed
+    tk_msg = pk_msg
+    tk_line = pk_tline
+    return k
+}
+
+// ---------------------------------------------------------------------------
+// ExprResult helpers
+
+fn fdEmpty(): FieldDef {
+    return FieldDef{ name_off: 0, name_len: 0, ty: tyVoid(), offset: 0, has_default: false, default: constI32(0) }
+}
+
+fn lvalNone(): LVal {
+    return LVal{ kind: LValKind.local, slot: 0, ty: tyVoid(), is_var: false, def: fdEmpty(), elem: scalarKind(ScalarKind.none), len: 0 }
+}
+
+fn exprBasic(t: Ty): ExprResult {
+    return ExprResult{ ty: t, fresh: false, has_pending: false, pending: constI32(0), has_lval: false, lval: lvalNone(), undo: 0 }
+}
+
+fn fieldDefAt(i: i32): FieldDef {
+    return FieldDef{ name_off: fd_name[i], name_len: nLen(fd_name[i]), ty: fdGetTy(i), offset: fd_offset[i], has_default: fd_has_def[i], default: fdGetDef(i) }
+}
+
+// ---------------------------------------------------------------------------
+// literal materialisation and implicit conversions
+
+fn naturalTy(p: Const): Ty {
+    if p.kind == ConstKind.i32 { return tyI32() }
+    if p.kind == ConstKind.fixed { return tyFixed() }
+    if p.kind == ConstKind.fixed32 { return tyFixed32() }
+    if p.kind == ConstKind.bool_ { return tyBool() }
+    return tyArray(p.s_len as u32, scalarKind(ScalarKind.u8))
+}
+
+fn emitRangeCheck(width: i32) {
+    emitOp(Op.range_check)
+    emit32(width)
+}
+
+fn emitRetag(t: Ty) {
+    if t.kind == TyKind.fixed {
+        emitKind(Op.retag, K_FIXED)
+    } else if t.kind == TyKind.fixed32 {
+        emitKind(Op.retag, K_FIXED32)
+    } else if t.kind == TyKind.bool_ {
+        emitKind(Op.retag, K_BOOL)
+    }
+}
+
+// emit a pending literal with type `target`, checking the range
+fn emitPending(p: Const, target: Ty) {
+    if hasErr() {
+        return
+    }
+    if p.kind == ConstKind.i32 {
+        let v = p.i
+        if target.kind == TyKind.i32 {
+            emitConst(constI32(v))
+        } else if target.kind == TyKind.handle or target.kind == TyKind.u32 {
+            if v < 0 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constI32(v))
+        } else if target.kind == TyKind.u16 {
+            if v < 0 or v > 65535 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constI32(v))
+        } else if target.kind == TyKind.u8 {
+            if v < 0 or v > 255 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constI32(v))
+        } else if target.kind == TyKind.fixed {
+            let s = v * 65536
+            if v > 32767 or v < -32768 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constFixed(s))
+        } else if target.kind == TyKind.fixed32 {
+            let s = v * 256
+            if v > 8388607 or v < -8388608 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constFixed32(s))
+        } else if target.kind == TyKind.enum_ {
+            let cnt = ed_member_count[target.id]
+            if v < 0 or v >= cnt {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constI32(v))
+        } else {
+            fail(PErr.type_mismatch)
+        }
+        return
+    }
+    if p.kind == ConstKind.fixed {
+        if target.kind == TyKind.fixed {
+            emitConst(p)
+        } else if target.kind == TyKind.fixed32 {
+            emitConst(constFixed32(p.i / 256))
+        } else {
+            fail(PErr.type_mismatch)
+        }
+        return
+    }
+    if p.kind == ConstKind.fixed32 {
+        if target.kind == TyKind.fixed32 {
+            emitConst(p)
+        } else if target.kind == TyKind.fixed {
+            if p.i > 8388607 or p.i < -8388608 {
+                fail(PErr.type_mismatch)
+                return
+            }
+            emitConst(constFixed(p.i * 256))
+        } else {
+            fail(PErr.type_mismatch)
+        }
+        return
+    }
+    if p.kind == ConstKind.bool_ {
+        if target.kind == TyKind.bool_ {
+            emitConst(p)
+        } else {
+            fail(PErr.type_mismatch)
+        }
+        return
+    }
+    // string
+    if target.kind == TyKind.array {
+        if target.elem.kind != ScalarKind.u8 {
+            fail(PErr.type_mismatch)
+            return
+        }
+        if p.s_len > target.arr_len {
+            fail(PErr.string_too_long)
+            return
+        }
+        let idx = addConst(p)
+        emitOp(Op.strbuf)
+        emit32(idx)
+        emit32(target.arr_len as i32)
+        return
+    }
+    if target.kind == TyKind.slice {
+        if target.elem.kind != ScalarKind.u8 {
+            fail(PErr.type_mismatch)
+            return
+        }
+        let idx = addConst(p)
+        emitOp(Op.strbuf)
+        emit32(idx)
+        emit32(p.s_len)
+        emitConst(constI32(0))
+        emitConst(constI32(p.s_len))
+        emitOp(Op.slice_make)
+        emit32(p.s_len)
+        emit32(1)
+        return
+    }
+    fail(PErr.type_mismatch)
+}
+
+// the type a value takes when nothing else dictates one
+fn settle(e: ExprResult): Ty {
+    if not e.has_pending {
+        return e.ty
+    }
+    var t = naturalTy(e.pending)
+    if e.ty.kind == TyKind.enum_ {
+        t = e.ty
+    }
+    emitPending(e.pending, t)
+    return t
+}
+
+fn coerce(e: ExprResult, target: Ty) {
+    if hasErr() {
+        return
+    }
+    if enumClash(e.ty, target) {
+        fail(PErr.type_mismatch)
+        return
+    }
+    if e.has_pending {
+        emitPending(e.pending, target)
+        return
+    }
+    if tyEql(e.ty, target) {
+        return
+    }
+    if intKind(e.ty) and intKind(target) {
+        if target.kind == TyKind.u8 {
+            emitRangeCheck(1)
+        } else if target.kind == TyKind.u16 {
+            emitRangeCheck(2)
+        } else if target.kind == TyKind.u32 {
+            emitRangeCheck(4)
+        }
+        return
+    }
+    if e.ty.kind != TyKind.array {
+        fail(PErr.type_mismatch)
+        return
+    }
+    if target.kind == TyKind.slice {
+        if not scalarEql(e.ty.elem, target.elem) {
+            fail(PErr.type_mismatch)
+            return
+        }
+        emitConst(constI32(0))
+        emitConst(constI32(e.ty.arr_len as i32))
+        emitOp(Op.slice_make)
+        emit32(e.ty.arr_len as i32)
+        emit32(scalarSize(e.ty.elem) as i32)
+        return
+    }
+    if target.kind == TyKind.array {
+        if e.ty.arr_len != target.arr_len {
+            fail(PErr.type_mismatch)
+            return
+        }
+        if not intKind(scalarTy(e.ty.elem)) or not intKind(scalarTy(target.elem)) or enumClash(scalarTy(e.ty.elem), scalarTy(target.elem)) {
+            fail(PErr.type_mismatch)
+            return
+        }
+        let src = newTemp()
+        emitOp(Op.store)
+        emit16(src)
+        emitOp(Op.arr_new)
+        emit32(scalarSize(target.elem) as i32)
+        emit32(target.arr_len as i32)
+        var i: i32 = 0
+        while i < (target.arr_len as i32) {
+            emitOp(Op.dup)
+            emitConst(constI32(i))
+            emitOp(Op.load)
+            emit16(src)
+            emitConst(constI32(i))
+            emitOp(Op.arr_get_32)
+            emit32(scalarSize(e.ty.elem) as i32)
+            emit32(e.ty.arr_len as i32)
+            emitOp(Op.arr_set_32)
+            emit32(scalarSize(target.elem) as i32)
+            emit32(target.arr_len as i32)
+            i = i + 1
+        }
+        return
+    }
+    fail(PErr.type_mismatch)
+}
+
+// value semantics: a composite that still has another owner is copied
+fn emitOwned(t: Ty, e: ExprResult) {
+    if not isComposite(t) or e.fresh or e.has_pending {
+        return
+    }
+    emitOp(Op.copy_obj)
+    emit32(typeSize(t) as i32)
+}
+
+// store the value on the stack into field `f` of the struct below it
+fn emitFieldSet(f: i32) {
+    let ft = fdGetTy(f)
+    if isComposite(ft) {
+        emitOp(Op.field_set_obj)
+    } else {
+        emitOp(Op.field_set_32)
+    }
+    emit32(fd_offset[f] as i32)
+    emit32(typeSize(ft) as i32)
+}
+
+fn emitFieldDefault(f: i32) {
+    let ft = fdGetTy(f)
+    if not fd_has_def[f] and not isComposite(ft) {
+        return
+    }
+    emitOp(Op.dup)
+    if fd_has_def[f] {
+        emitPending(fdGetDef(f), ft)
+    } else {
+        emitZero(ft)
+    }
+    emitFieldSet(f)
+}
+
+fn emitZero(t: Ty) {
+    if t.kind == TyKind.array {
+        emitOp(Op.arr_new)
+        emit32(scalarSize(t.elem) as i32)
+        emit32(t.arr_len as i32)
+        return
+    }
+    if t.kind == TyKind.struct_ {
+        emitOp(Op.new_struct)
+        emit32(sd_size[t.id] as i32)
+        let base = sd_field_start[t.id]
+        let cnt = sd_field_count[t.id]
+        var i = 0
+        while i < cnt {
+            emitFieldDefault(base + i)
+            i = i + 1
+        }
+        return
+    }
+    if t.kind == TyKind.fixed {
+        emitConst(constFixed(0))
+        return
+    }
+    if t.kind == TyKind.fixed32 {
+        emitConst(constFixed32(0))
+        return
+    }
+    if t.kind == TyKind.bool_ {
+        emitConst(constBool(false))
+        return
+    }
+    if t.kind == TyKind.void_ or t.kind == TyKind.slice {
+        fail(PErr.unsupported)
+        return
+    }
+    emitConst(constI32(0))
+}
+
+// convert one operand (on top of the stack) to the operation's type
+fn emitOperand(e: ExprResult, target: Ty) {
+    if e.has_pending {
+        if isFixed(target) {
+            emitPending(e.pending, target)
+        } else if target.kind == TyKind.bool_ {
+            emitPending(e.pending, tyBool())
+        } else {
+            emitPending(e.pending, tyI32())
+        }
+        return
+    }
+    if isFixed(target) and intKind(e.ty) {
+        if target.kind == TyKind.fixed {
+            emitKind(Op.convert, K_FIXED)
+        } else {
+            emitKind(Op.convert, K_FIXED32)
+        }
+    }
+}
+
+// Type a binary operation whose left operand ends at `mark` and whose right
+// operand has just been emitted. Returns the type both are converted to.
+fn binTypes(a: ExprResult, b: ExprResult, mark: i32): Ty {
+    if enumClash(a.ty, b.ty) {
+        fail(PErr.type_mismatch)
+        return tyI32()
+    }
+    var at = a.ty
+    if a.has_pending {
+        at = naturalTy(a.pending)
+    }
+    var bt = b.ty
+    if b.has_pending {
+        bt = naturalTy(b.pending)
+    }
+    var t = tyI32()
+    if isFixed(at) or isFixed(bt) {
+        if not a.has_pending and isFixed(at) {
+            t = at
+        } else if not b.has_pending and isFixed(bt) {
+            t = bt
+        } else if isFixed(at) {
+            t = at
+        } else {
+            t = bt
+        }
+        // each operand must be an integer or an agreeing fixed type
+        var bad = false
+        if not intKind(at) and not (isFixed(at) and (a.has_pending or tyEql(at, t))) {
+            bad = true
+        }
+        if not intKind(bt) and not (isFixed(bt) and (b.has_pending or tyEql(bt, t))) {
+            bad = true
+        }
+        if bad {
+            fail(PErr.type_mismatch)
+            return tyI32()
+        }
+    } else if at.kind == TyKind.bool_ and bt.kind == TyKind.bool_ {
+        t = tyBool()
+    } else if not intKind(at) or not intKind(bt) {
+        fail(PErr.type_mismatch)
+        return tyI32()
+    }
+    let end = fs_code_n
+    let lines_len = fs_line_n
+    emitOperand(a, t)
+    hoist(mark, end, lines_len)
+    emitOperand(b, t)
+    return t
+}
+
+// ---------------------------------------------------------------------------
+// expressions
+
+fn parseExpr(): ExprResult {
+    return parseOr()
+}
+
+fn parseOr(): ExprResult {
+    var left = parseAnd()
+    if hasErr() {
+        return left
+    }
+    var go = true
+    while go and tk_kind == TokKind.kw_or and sameLine() {
+        advance()
+        coerce(left, tyBool())
+        if hasErr() {
+            return left
+        }
+        let to_right = emitJump(Op.jz)
+        emitConst(constBool(true))
+        let to_end = emitJump(Op.jmp)
+        patchJump(to_right)
+        let right = parseAnd()
+        if hasErr() {
+            return left
+        }
+        coerce(right, tyBool())
+        if hasErr() {
+            return left
+        }
+        patchJump(to_end)
+        left = exprBasic(tyBool())
+        if not sameLine() {
+            go = false
+        }
+    }
+    return left
+}
+
+fn parseAnd(): ExprResult {
+    var left = parseNot()
+    if hasErr() {
+        return left
+    }
+    var go = true
+    while go and tk_kind == TokKind.kw_and and sameLine() {
+        advance()
+        coerce(left, tyBool())
+        if hasErr() {
+            return left
+        }
+        let at = emitJump(Op.jz)
+        let right = parseNot()
+        if hasErr() {
+            return left
+        }
+        coerce(right, tyBool())
+        if hasErr() {
+            return left
+        }
+        let skip = emitJump(Op.jmp)
+        patchJump(at)
+        emitConst(constBool(false))
+        patchJump(skip)
+        left = exprBasic(tyBool())
+        if not sameLine() {
+            go = false
+        }
+    }
+    return left
+}
+
+fn parseNot(): ExprResult {
+    if tk_kind == TokKind.kw_not {
+        advance()
+        let e = parseNot()
+        if hasErr() {
+            return e
+        }
+        coerce(e, tyBool())
+        if hasErr() {
+            return e
+        }
+        emitOp(Op.not_)
+        return exprBasic(tyBool())
+    }
+    return parseCompare()
+}
+
+fn parseCompare(): ExprResult {
+    var left = parseAdd()
+    if hasErr() {
+        return left
+    }
+    var go = true
+    while go {
+        var op: Op = Op.eq
+        var have = true
+        if tk_kind == TokKind.eqeq {
+            op = Op.eq
+        } else if tk_kind == TokKind.neq {
+            op = Op.ne
+        } else if tk_kind == TokKind.lt {
+            op = Op.lt
+        } else if tk_kind == TokKind.le {
+            op = Op.le
+        } else if tk_kind == TokKind.gt {
+            op = Op.gt
+        } else if tk_kind == TokKind.ge {
+            op = Op.ge
+        } else {
+            have = false
+        }
+        if not have or not sameLine() {
+            go = false
+        } else {
+            advance()
+            let mark = fs_code_n
+            let right = parseAdd()
+            if hasErr() {
+                return left
+            }
+            let t = binTypes(left, right, mark)
+            if hasErr() {
+                return left
+            }
+            if t.kind == TyKind.bool_ and op != Op.eq and op != Op.ne {
+                fail(PErr.type_mismatch)
+                return left
+            }
+            emitOp(op)
+            left = exprBasic(tyBool())
+            if not sameLine() {
+                go = false
+            }
+        }
+    }
+    return left
+}
+
+fn parseAdd(): ExprResult {
+    var left = parseMul()
+    if hasErr() {
+        return left
+    }
+    var go = true
+    while go {
+        var op: Op = Op.add
+        var have = true
+        if tk_kind == TokKind.plus {
+            op = Op.add
+        } else if tk_kind == TokKind.minus {
+            op = Op.sub
+        } else {
+            have = false
+        }
+        if not have or not sameLine() {
+            go = false
+        } else {
+            advance()
+            let mark = fs_code_n
+            let right = parseMul()
+            if hasErr() {
+                return left
+            }
+            let ty = binTypes(left, right, mark)
+            if hasErr() {
+                return left
+            }
+            if ty.kind == TyKind.bool_ {
+                fail(PErr.type_mismatch)
+                return left
+            }
+            emitOp(op)
+            left = exprBasic(ty)
+            if not sameLine() {
+                go = false
+            }
+        }
+    }
+    return left
+}
+
+fn parseMul(): ExprResult {
+    var left = parseUnary()
+    if hasErr() {
+        return left
+    }
+    var go = true
+    while go {
+        let kind = tk_kind
+        if (kind != TokKind.star and kind != TokKind.slash and kind != TokKind.percent) or not sameLine() {
+            go = false
+        } else {
+            advance()
+            let mark = fs_code_n
+            let right = parseUnary()
+            if hasErr() {
+                return left
+            }
+            let ty = binTypes(left, right, mark)
+            if hasErr() {
+                return left
+            }
+            if ty.kind == TyKind.bool_ {
+                fail(PErr.type_mismatch)
+                return left
+            }
+            if isFixed(ty) {
+                if kind == TokKind.percent {
+                    fail(PErr.type_mismatch)
+                    return left
+                }
+                if kind == TokKind.star {
+                    emitOp(Op.fmul)
+                } else {
+                    emitOp(Op.fdiv)
+                }
+                var fw = 8
+                if ty.kind == TyKind.fixed {
+                    fw = 16
+                }
+                emitB(fw)
+            } else if kind == TokKind.star {
+                emitOp(Op.mul)
+            } else if kind == TokKind.slash {
+                emitOp(Op.div)
+            } else {
+                emitOp(Op.rem)
+            }
+            left = exprBasic(ty)
+        }
+    }
+    return left
+}
+
+fn parseUnary(): ExprResult {
+    if tk_kind == TokKind.minus {
+        advance()
+        // -2147483648 is only valid with its sign
+        if tk_kind == TokKind.int and tk_int == 0x80000000 {
+            let v = intLiteral(true)
+            var e = exprBasic(tyI32())
+            e.has_pending = true
+            e.pending = constI32(v)
+            return parsePostfix(e)
+        }
+        let e = parseUnary()
+        if hasErr() {
+            return e
+        }
+        if e.has_pending {
+            if e.ty.kind == TyKind.enum_ {
+                fail(PErr.type_mismatch)
+                return e
+            }
+            let n = negateConst(e.pending)
+            if hasErr() {
+                return e
+            }
+            var r = exprBasic(naturalTy(n))
+            r.has_pending = true
+            r.pending = n
+            return r
+        }
+        if not intKind(e.ty) and not isFixed(e.ty) {
+            fail(PErr.type_mismatch)
+            return e
+        }
+        emitOp(Op.neg)
+        // the result of negating an unsigned value must be range-checked again
+        if isFixed(e.ty) {
+            return exprBasic(e.ty)
+        }
+        return exprBasic(tyI32())
+    }
+    if tk_kind == TokKind.kw_try {
+        advance()
+        return parseTryExpr()
+    }
+    return parseCast()
+}
+
+fn parseCast(): ExprResult {
+    var e = parseTerm()
+    if hasErr() {
+        return e
+    }
+    var go = true
+    while go and tk_kind == TokKind.kw_as and sameLine() {
+        advance()
+        let target = parseType()
+        if hasErr() {
+            return e
+        }
+        emitCast(e, target)
+        if hasErr() {
+            return e
+        }
+        e = exprBasic(target)
+        if not sameLine() {
+            go = false
+        }
+    }
+    return e
+}
+
+fn emitCast(e: ExprResult, target: Ty) {
+    let src = settle(e)
+    if hasErr() {
+        return
+    }
+    if tyEql(src, target) {
+        return
+    }
+    let numeric = intKind(src) or isFixed(src)
+    if target.kind == TyKind.i32 or target.kind == TyKind.u32 or target.kind == TyKind.u16 or target.kind == TyKind.u8 {
+        if not numeric {
+            fail(PErr.type_mismatch)
+            return
+        }
+        if isFixed(src) {
+            emitKind(Op.convert, K_INT)
+        }
+        if target.kind != TyKind.i32 {
+            emitRangeCheck(scalarSize(tyScalar(target)) as i32)
+        }
+        return
+    }
+    if target.kind == TyKind.handle or target.kind == TyKind.enum_ {
+        if not intKind(src) {
+            fail(PErr.type_mismatch)
+        }
+        return
+    }
+    if target.kind == TyKind.fixed or target.kind == TyKind.fixed32 {
+        if not numeric {
+            fail(PErr.type_mismatch)
+            return
+        }
+        if target.kind == TyKind.fixed {
+            emitKind(Op.convert, K_FIXED)
+        } else {
+            emitKind(Op.convert, K_FIXED32)
+        }
+        return
+    }
+    fail(PErr.type_mismatch)
+}
+
+fn parseTerm(): ExprResult {
+    var e = exprBasic(tyVoid())
+    if tk_kind == TokKind.int {
+        let v = intLiteral(false)
+        e = exprBasic(tyI32())
+        e.has_pending = true
+        e.pending = constI32(v)
+    } else if tk_kind == TokKind.fixed {
+        let v = tk_fixed
+        advance()
+        e = exprBasic(tyFixed())
+        e.has_pending = true
+        e.pending = constFixed(v)
+    } else if tk_kind == TokKind.kw_true {
+        advance()
+        e = exprBasic(tyBool())
+        e.has_pending = true
+        e.pending = constBool(true)
+    } else if tk_kind == TokKind.kw_false {
+        advance()
+        e = exprBasic(tyBool())
+        e.has_pending = true
+        e.pending = constBool(false)
+    } else if tk_kind == TokKind.str {
+        let n = expectString()
+        if hasErr() {
+            return e
+        }
+        let c = strConst(n)
+        e = exprBasic(naturalTy(c))
+        e.has_pending = true
+        e.pending = c
+    } else if tk_kind == TokKind.lparen {
+        advance()
+        let r = parseExpr()
+        if hasErr() {
+            return r
+        }
+        expect(TokKind.rparen)
+        e = r
+        e.has_lval = false
+    } else if tk_kind == TokKind.lbracket {
+        e = parseArrayLiteral()
+    } else if tk_kind == TokKind.ident {
+        e = parseIdentExpr()
+    } else if tk_kind == TokKind.kw_if {
+        let r = parseIf(true)
+        e = exprBasic(r.ty)
+        e.fresh = true
+    } else if tk_kind == TokKind.kw_switch {
+        let r = parseSwitch(true)
+        e = exprBasic(r.ty)
+        e.fresh = true
+    } else {
+        fail(PErr.expected_expr)
+        return e
+    }
+    if hasErr() {
+        return e
+    }
+    return parsePostfix(e)
+}
+
+fn parsePostfix(e0: ExprResult): ExprResult {
+    var e = e0
+    var go = true
+    while go and not hasErr() {
+        if not sameLine() or (tk_kind != TokKind.dot and tk_kind != TokKind.lbracket) {
+            go = false
+        } else {
+            if e.has_pending {
+                let t = settle(e)
+                if hasErr() {
+                    return e
+                }
+                e = exprBasic(t)
+                e.fresh = true
+            }
+            if tk_kind == TokKind.dot {
+                advance()
+                if tk_kind != TokKind.ident {
+                    fail(PErr.expected_name)
+                    return e
+                }
+                let fname = internTok()
+                advance()
+                if e.ty.kind != TyKind.struct_ {
+                    fail(PErr.not_a_struct)
+                    return e
+                }
+                let f = findFieldP(e.ty.id as i32, fname)
+                if f < 0 {
+                    fail(PErr.unknown_field)
+                    return e
+                }
+                let base_var = e.has_lval and lvalIsVar(e.lval)
+                let undo = fs_code_n
+                emitFieldGet(f)
+                var r = exprBasic(fdGetTy(f))
+                r.has_lval = true
+                r.lval = LVal{ kind: LValKind.field, slot: f as u16, ty: fdGetTy(f), is_var: base_var, def: fieldDefAt(f), elem: scalarKind(ScalarKind.none), len: 0 }
+                r.undo = undo
+                e = r
+            } else {
+                advance()
+                var is_array = false
+                var elem = scalarKind(ScalarKind.none)
+                var len: i32 = -1
+                if e.ty.kind == TyKind.array {
+                    is_array = true
+                    elem = e.ty.elem
+                    len = e.ty.arr_len as i32
+                } else if e.ty.kind == TyKind.slice {
+                    is_array = true
+                    elem = e.ty.elem
+                }
+                if not is_array {
+                    fail(PErr.not_an_array)
+                    return e
+                }
+                let ix = parseExpr()
+                if hasErr() {
+                    return e
+                }
+                coerce(ix, tyI32())
+                if hasErr() {
+                    return e
+                }
+                if tk_kind == TokKind.dotdot {
+                    if len < 0 {
+                        fail(PErr.unsupported)
+                        return e
+                    }
+                    advance()
+                    let ix2 = parseExpr()
+                    if hasErr() {
+                        return e
+                    }
+                    coerce(ix2, tyI32())
+                    if hasErr() {
+                        return e
+                    }
+                    expect(TokKind.rbracket)
+                    if hasErr() {
+                        return e
+                    }
+                    emitOp(Op.slice_make)
+                    emit32(len)
+                    emit32(scalarSize(elem) as i32)
+                    e = exprBasic(tySlice(elem))
+                } else {
+                    expect(TokKind.rbracket)
+                    if hasErr() {
+                        return e
+                    }
+                    let base_var = e.has_lval and lvalIsVar(e.lval)
+                    let undo = fs_code_n
+                    if len >= 0 {
+                        emitOp(Op.arr_get_32)
+                        emit32(scalarSize(elem) as i32)
+                        emit32(len)
+                        var r = exprBasic(scalarTy(elem))
+                        r.has_lval = true
+                        r.lval = LVal{ kind: LValKind.index, slot: 0, ty: scalarTy(elem), is_var: base_var, def: fdEmpty(), elem: elem, len: len as u32 }
+                        r.undo = undo
+                        e = r
+                    } else {
+                        emitOp(Op.slice_get_32)
+                        emit32(scalarSize(elem) as i32)
+                        e = exprBasic(scalarTy(elem))
+                    }
+                    emitRetag(elemToTy(elem))
+                }
+            }
+        }
+    }
+    return e
+}
+
+fn elemToTy(s: Scalar): Ty {
+    return scalarTy(s)
+}
+
+fn emitFieldGet(f: i32) {
+    let ft = fdGetTy(f)
+    if isComposite(ft) {
+        emitOp(Op.field_get_obj)
+        emit32(fd_offset[f] as i32)
+    } else {
+        emitOp(Op.field_get_32)
+        emit32(fd_offset[f] as i32)
+        emit32(typeSize(ft) as i32)
+        emitRetag(ft)
+    }
+}
+
+fn parseStructLiteral(si: i32): ExprResult {
+    advance() // name
+    expect(TokKind.lbrace)
+    if hasErr() {
+        return exprBasic(tyStruct(si as u32))
+    }
+    emitOp(Op.new_struct)
+    emit32(sd_size[si] as i32)
+    var seen: [i32; 64]
+    var seen_n: i32 = 0
+    let base = sd_field_start[si]
+    let cnt = sd_field_count[si]
+    while tk_kind != TokKind.rbrace and tk_kind != TokKind.eof and not hasErr() {
+        if tk_kind != TokKind.ident {
+            fail(PErr.expected_name)
+            return exprBasic(tyStruct(si as u32))
+        }
+        let fname = internTok()
+        advance()
+        expect(TokKind.colon)
+        if hasErr() {
+            return exprBasic(tyStruct(si as u32))
+        }
+        let field = findFieldP(si, fname)
+        if field < 0 {
+            fail(PErr.unknown_field)
+            return exprBasic(tyStruct(si as u32))
+        }
+        var i = 0
+        while i < seen_n {
+            if seen[i] == field {
+                fail(PErr.duplicate_field)
+                return exprBasic(tyStruct(si as u32))
+            }
+            i = i + 1
+        }
+        if seen_n < 64 {
+            seen[seen_n] = field
+            seen_n = seen_n + 1
+        }
+        emitOp(Op.dup)
+        let val = parseExpr()
+        if hasErr() {
+            return exprBasic(tyStruct(si as u32))
+        }
+        coerce(val, fdGetTy(field))
+        if hasErr() {
+            return exprBasic(tyStruct(si as u32))
+        }
+        emitFieldSet(field)
+        if tk_kind == TokKind.comma {
+            advance()
+        }
+    }
+    expect(TokKind.rbrace)
+    if hasErr() {
+        return exprBasic(tyStruct(si as u32))
+    }
+    var j = 0
+    while j < cnt {
+        var given = false
+        var k = 0
+        while k < seen_n {
+            if seen[k] == base + j {
+                given = true
+            }
+            k = k + 1
+        }
+        if not given {
+            emitFieldDefault(base + j)
+        }
+        j = j + 1
+    }
+    var r = exprBasic(tyStruct(si as u32))
+    r.fresh = true
+    return r
+}
+
+fn parseArrayLiteral(): ExprResult {
+    advance() // [
+    var count: i32 = 0
+    var elem = scalarKind(ScalarKind.none)
+    while tk_kind != TokKind.rbracket and tk_kind != TokKind.eof and not hasErr() {
+        let e = parseExpr()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        if count == 0 {
+            var t = e.ty
+            if e.has_pending {
+                if e.ty.kind == TyKind.enum_ {
+                    t = e.ty
+                } else {
+                    t = naturalTy(e.pending)
+                }
+            }
+            elem = tyScalar(t)
+            if elem.kind == ScalarKind.none {
+                fail(PErr.type_mismatch)
+                return exprBasic(tyVoid())
+            }
+        }
+        coerce(e, scalarTy(elem))
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        count = count + 1
+        if count > 256 {
+        fail(PErr.too_complex)
+            return exprBasic(tyVoid())
+        }
+        if tk_kind == TokKind.comma {
+            advance()
+        }
+    }
+    expect(TokKind.rbracket)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    emitOp(Op.arr_lit)
+    emit32(scalarSize(elem) as i32)
+    emit32(count)
+    var r = exprBasic(tyArray(count as u32, elem))
+    r.fresh = true
+    return r
+}
+
+fn parseIdentExpr(): ExprResult {
+    let name = internTok()
+    let ei = findEnumName(name)
+    if ei >= 0 {
+        if peekKind() == TokKind.dot {
+            advance() // name
+            advance() // .
+            let m = expectMember(ei)
+            if hasErr() {
+                return exprBasic(tyVoid())
+            }
+            var r = exprBasic(tyEnum(ei as u32))
+            r.has_pending = true
+            r.pending = constI32(m)
+            return r
+        }
+    }
+    let si = findStructName(name)
+    if si >= 0 {
+        if not isValueName(name) and peekKind() == TokKind.lbrace {
+            return parseStructLiteral(si)
+        }
+    }
+    if peekKind() == TokKind.lparen {
+        let fsi = findSigName(name)
+        if fsi >= 0 {
+            return parseCall(fsi)
+        }
+        if isValueName(name) {
+            fail(PErr.not_a_function)
+            return exprBasic(tyVoid())
+        }
+        return parseHostOrBuiltin(name)
+    }
+    let li = findLocalName(name)
+    if li >= 0 {
+        let undo = fs_code_n
+        advance()
+        emitOp(Op.load)
+        emit16(lc_slot[li])
+        var r = exprBasic(lcTyAt(li))
+        r.has_lval = true
+        r.lval = LVal{ kind: LValKind.local, slot: lc_slot[li] as u16, ty: lcTyAt(li), is_var: lc_isvar[li], def: fdEmpty(), elem: scalarKind(ScalarKind.none), len: 0 }
+        r.undo = undo
+        return r
+    }
+    let gi = findGlobalName(name)
+    if gi >= 0 {
+        let undo = fs_code_n
+        advance()
+        emitOp(Op.gload)
+        emit16(gl_slot[gi] as i32)
+        var r = exprBasic(glGetTy(gi))
+        r.has_lval = true
+        r.lval = LVal{ kind: LValKind.global, slot: gl_slot[gi], ty: glGetTy(gi), is_var: gl_is_var[gi], def: fdEmpty(), elem: scalarKind(ScalarKind.none), len: 0 }
+        r.undo = undo
+        return r
+    }
+    let ci = findConstDefName(name)
+    if ci >= 0 {
+        advance()
+        let c = cdGetVal(ci)
+        var r = exprBasic(naturalTy(c))
+        r.has_pending = true
+        r.pending = c
+        return r
+    }
+    fail(PErr.undefined_variable)
+    return exprBasic(tyVoid())
+}
+
+fn parseCall(si: i32): ExprResult {
+    advance() // name
+    expect(TokKind.lparen)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    let pstart = sg_pstart[si]
+    let pcount = sg_pcount[si]
+    var argc: i32 = 0
+    while tk_kind != TokKind.rparen and tk_kind != TokKind.eof and not hasErr() {
+        let a = parseExpr()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        if argc >= pcount {
+            fail(PErr.wrong_arity)
+            return exprBasic(tyVoid())
+        }
+        let pt = prGetTy(pstart + argc)
+        coerce(a, pt)
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        emitOwned(pt, a)
+        argc = argc + 1
+        if tk_kind != TokKind.comma {
+            expect(TokKind.rparen)
+            if hasErr() {
+                return exprBasic(tyVoid())
+            }
+            if argc != pcount {
+                fail(PErr.wrong_arity)
+                return exprBasic(tyVoid())
+            }
+            emitOp(Op.call)
+            emit32(si)
+            emitB(argc)
+            var rt = tyVoid()
+            if sg_has_ret[si] {
+                rt = sgGetRet(si)
+            } else {
+                emitOp(Op.pop)
+            }
+            var r = exprBasic(rt)
+            r.fresh = true
+            return r
+        }
+        advance()
+    }
+    expect(TokKind.rparen)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    if argc != pcount {
+        fail(PErr.wrong_arity)
+        return exprBasic(tyVoid())
+    }
+    emitOp(Op.call)
+    emit32(si)
+    emitB(argc)
+    var rt = tyVoid()
+    if sg_has_ret[si] {
+        rt = sgGetRet(si)
+    } else {
+        emitOp(Op.pop)
+    }
+    var r = exprBasic(rt)
+    r.fresh = true
+    return r
+}
+
+// parse `, value` arguments of a host call or fmt, up to the closing paren
+fn parseLooseArg() {
+    let a = parseExpr()
+    if hasErr() {
+        return
+    }
+    let t = settle(a)
+    if hasErr() {
+        return
+    }
+    if t.kind == TyKind.void_ {
+        fail(PErr.type_mismatch)
+    }
+}
+
+// copy a packed name into esc_buf so that strConst can put it in the string pool
+fn nameToEsc(p: i32) {
+    let off = nOff(p)
+    let len = nLen(p)
+    esc_n = 0
+    var i = 0
+    while i < len and esc_n < 1024 {
+        esc_buf[esc_n] = np[off + i]
+        esc_n = esc_n + 1
+        i = i + 1
+    }
+}
+
+fn parseHostOrBuiltin(name: i32): ExprResult {
+    let line = tk_line
+    advance() // name
+    expect(TokKind.lparen)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    if nameIsName(name, n_print) and tk_kind == TokKind.str {
+        return parsePrintFmt()
+    }
+    if nameIsName(name, n_print_i32) {
+        let e = parseExpr()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        if e.has_pending {
+            emitPending(e.pending, tyI32())
+        } else if not intKind(e.ty) {
+            fail(PErr.type_mismatch)
+            return exprBasic(tyVoid())
+        }
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        expect(TokKind.rparen)
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        emitOp(Op.print_i32)
+        return exprBasic(tyVoid())
+    }
+    if nameIsName(name, n_print_str) {
+        let n = expectString()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        let c = strConst(n)
+        expect(TokKind.rparen)
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        emitConst(c)
+        emitOp(Op.print_str)
+        return exprBasic(tyVoid())
+    }
+    var argc: i32 = 0
+    if nameIsName(name, n_fmt) {
+        let buf = parseExpr()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        var elem = scalarKind(ScalarKind.none)
+        if buf.ty.kind == TyKind.array {
+            elem = buf.ty.elem
+        } else if buf.ty.kind == TyKind.slice {
+            elem = buf.ty.elem
+        } else {
+            fail(PErr.type_mismatch)
+            return exprBasic(tyVoid())
+        }
+        if buf.has_pending or elem.kind != ScalarKind.u8 {
+            fail(PErr.type_mismatch)
+            return exprBasic(tyVoid())
+        }
+        expect(TokKind.comma)
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        let sn = expectString()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        let cidx = addConst(strConst(sn))
+        while tk_kind == TokKind.comma {
+            advance()
+            parseLooseArg()
+            if hasErr() {
+                return exprBasic(tyVoid())
+            }
+            argc = argc + 1
+            if argc > max_params {
+                fail(PErr.wrong_arity)
+                return exprBasic(tyVoid())
+            }
+        }
+        expect(TokKind.rparen)
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        emitOp(Op.fmt_op)
+        emit32(cidx)
+        emitB(argc)
+        return exprBasic(tyI32())
+    }
+    var more = true
+    while more and tk_kind != TokKind.rparen and tk_kind != TokKind.eof and not hasErr() {
+        parseLooseArg()
+        if hasErr() {
+            return exprBasic(tyVoid())
+        }
+        argc = argc + 1
+        if argc > max_params {
+            fail(PErr.wrong_arity)
+            return exprBasic(tyVoid())
+        }
+        if tk_kind != TokKind.comma {
+            more = false
+        } else {
+            advance()
+        }
+    }
+    expect(TokKind.rparen)
+    if hasErr() {
+        return exprBasic(tyVoid())
+    }
+    // initialisers run before later functions are declared: remember the
+    // name so that such a call is not silently treated as a host call
+    if not inFunction() {
+        recordHostUse(name)
+    }
+    nameToEsc(name)
+    let cidx = addConst(strConst(esc_n))
+    emitOp(Op.call_host)
+    emit32(cidx)
+    emitB(argc)
+    return exprBasic(tyI32())
+}
+

@@ -1,0 +1,5 @@
+import "lib/math"
+
+fn main() {
+    print_i32(square(9))
+}

@@ -1,0 +1,10 @@
+fn main() {
+    var buffer: [u8; 64]
+    let count = fmt(buffer, "id={d}, active={b}", 42, true)
+    print(buffer[0..count])
+
+    let id = 42
+    let active = true
+    print("id={id}, active={active}")
+    print("literal braces: {{id}}")
+}
